@@ -20,7 +20,7 @@ import { getMessageListColumns, loadConversationPage } from "./utils";
 import type { ListMessage } from "./types";
 import { decorateMessageList } from "@mailflare/plugin-sdk/host/lib/plugins/host";
 import { summarizeNotesForRows } from "@mailflare/plugin-sdk/host/lib/notes/service";
-import { hasLabelId } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
+import { hasLabelId, inLabelView } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
 import { labelsForRows } from "@mailflare/plugin-sdk/host/lib/labels/service";
 import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 import { parseLimit, parseOffset } from "@mailflare/plugin-sdk/host/lib/api/query-params";
@@ -89,6 +89,7 @@ async function getHandler(request: Request) {
 	}
 	if (labelId) {
 		conditions.push(hasLabelId(labelId));
+		if (!status) conditions.push(inLabelView);
 	}
 	if (status) {
 		conditions.push(eq(messages.status, status));
@@ -155,6 +156,11 @@ async function getHandler(request: Request) {
 	// Which stored messages each visible row stands for, so acting on a
 	// conversation row acts on the whole conversation within this folder.
 	const threadMessageIds = new Map<string, string[]>();
+	// On the page of a label, which inbound messages a conversation row has
+	// and whether one of them is in the inbox.
+	const labelFacts = !!labelId && !status;
+	const threadInboundIds = new Map<string, string[]>();
+	const threadsInInbox = new Set<string>();
 	// Unread messages per conversation within this folder; the row's unread state
 	// has to match what marking it read will actually change.
 	const scopedThreadCounts = new Map<string, { total: number; unread: number }>();
@@ -167,7 +173,7 @@ async function getHandler(request: Request) {
 		const [pageRows, members] = await Promise.all([
 			selectInBatches(page.ids, (batch) => db.select(messageListColumns).from(messages).where(and(where, inArray(messages.id, batch)))),
 			selectInBatches(page.ids, (batch) => db
-				.select({ id: messages.id, key: threadKey, read: messages.read })
+				.select({ id: messages.id, key: threadKey, read: messages.read, direction: messages.direction, status: messages.status })
 				.from(messages)
 				.where(and(where, inArray(threadKey, db.select({ key: threadKey }).from(messages).where(inArray(messages.id, batch)))))),
 		]);
@@ -181,6 +187,12 @@ async function getHandler(request: Request) {
 			counts.total += 1;
 			if (!member.read) counts.unread += 1;
 			scopedThreadCounts.set(member.key, counts);
+			if (labelFacts && member.direction === "inbound") {
+				const inbound = threadInboundIds.get(member.key) ?? [];
+				inbound.push(member.id);
+				threadInboundIds.set(member.key, inbound);
+				if (member.status === "received") threadsInInbox.add(member.key);
+			}
 		}
 	} else {
 		const [totals, pageRows] = await Promise.all([
@@ -276,7 +288,8 @@ async function getHandler(request: Request) {
 	// neither selected nor sent here.
 	const enrichedRows = rows.map(({ rawR2Key: _rawR2Key, ...message }) => {
 		const threadStats = message.threadId ? threadCounts.get(message.threadId) : undefined;
-		const folderUnread = scopedThreadCounts.get(message.threadId ?? message.id)?.unread;
+		const rowKey = message.threadId ?? message.id;
+		const folderUnread = scopedThreadCounts.get(rowKey)?.unread;
 		const contactMap = contactMapsByUserId.get(message.userId);
 		const accountName = message.mailboxId ? mailboxNameMap.get(message.mailboxId) : null;
 		const firstTo = getFirstEmailAddressEntry(message.toAddr);
@@ -295,8 +308,14 @@ async function getHandler(request: Request) {
 			threadCount: threadStats?.total || 1,
 			threadUnread: (groupByThread ? folderUnread : threadStats?.unread) || 0,
 			...(groupByThread
-				? { threadMessageIds: threadMessageIds.get(message.threadId ?? message.id) ?? [message.id] }
+				? { threadMessageIds: threadMessageIds.get(rowKey) ?? [message.id] }
 				: {}),
+			...(labelFacts ? (groupByThread
+				? { inboundMessageIds: threadInboundIds.get(rowKey) ?? [], inInbox: threadsInInbox.has(rowKey) }
+				: message.direction === "inbound"
+					? { inboundMessageIds: [message.id], inInbox: message.status === "received" }
+					: { inboundMessageIds: [], inInbox: false }
+			) : {}),
 		};
 	});
 

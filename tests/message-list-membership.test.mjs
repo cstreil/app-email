@@ -46,6 +46,8 @@ test("Starred ignores status, folder and snooze changes", () => {
 	assert.equal(messageMatchesFolder(state({ starred: true }), "starred", null, NOW), true);
 	assert.equal(messageMatchesFolder(state({ starred: true, status: "archived", folderId: "f1", snoozedUntil: "2026-11-14T13:00:00.000Z" }), "starred", null, NOW), true);
 	assert.equal(messageMatchesFolder(state({ starred: false }), "starred", null, NOW), false);
+	assert.equal(messageMatchesFolder(state({ status: "archived" }), "label", null, NOW), true, "archiving keeps a row on its label's page");
+	assert.equal(messageMatchesFolder(state({ status: "trash" }), "label", null, NOW), false);
 });
 
 test("inbox excludes custom folders and active snoozes", () => {
@@ -83,6 +85,8 @@ test("list keys resolve to the same query the server received", () => {
 	assert.deepEqual(getListMembershipContext(new URLSearchParams({ direction: "inbound", status: "received" })), { folder: "inbox" });
 	assert.deepEqual(getListMembershipContext("status=received&folderId=f1"), { folder: "inbox", folderId: "f1" });
 	assert.deepEqual(getListMembershipContext("starred=true"), { folder: "starred" });
+	assert.deepEqual(getListMembershipContext("labelId=l1"), { folder: "label" });
+	assert.deepEqual(getListMembershipContext("labelId=l1&direction=inbound&status=received"), { folder: "inbox" });
 	assert.deepEqual(getListMembershipContext("snoozed=true"), { folder: "snoozed" });
 	assert.deepEqual(getListMembershipContext("direction=outbound&status=sent"), { folder: "sent" });
 	assert.deepEqual(getListMembershipContext("direction=outbound&scheduled=true"), { folder: "scheduled" });

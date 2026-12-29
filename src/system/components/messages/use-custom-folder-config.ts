@@ -7,7 +7,7 @@ import { getMailboxFolders } from "@mailflare/plugin-sdk/host/lib/folders/client
 import type { CustomFolderSummary } from "./custom-folder-config-types";
 import type { MessageFolderConfig } from "@mailflare/plugin-sdk/host/components/messages/types";
 
-/** A label is the inbox list filtered to conversations that carry it. Mail is not moved. */
+/** The page of a label: the mail of its conversations wherever it is filed, with the actions of the inbox. */
 export function useCustomFolderConfig(folderId: string): MessageFolderConfig {
 	const { selectedMailbox } = useSelectedMailbox();
 	const [folderName, setFolderName] = useState("Label");

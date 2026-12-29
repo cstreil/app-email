@@ -33,6 +33,7 @@ import type { MessageListPageData } from "./message-list-pages-types";
 import { getEmptyPageOffset } from "./page-offset";
 import { SwipeableRow } from "./swipeable-row";
 import { MessageListRowActions } from "./message-list-row-actions";
+import { getRowActionMessageIds, getRowDragMessageIds, getRowMessageIds } from "./message-row-ids-utils";
 import { dispatchMessageCountsDelta, toggleMessageStar } from "./message-list-row-actions-utils";
 import { useMessageNavigation } from "./message-navigation";
 import { rememberOpenedUnreadMessage } from "./message-detail-navigation-utils";
@@ -170,18 +171,27 @@ function supportsRowActions(folder: MessageFolderConfig["folder"]): boolean {
 	return folder === "inbox" || folder === "promotions" || folder === "snoozed" || folder === "archived" || folder === "spam" || folder === "trash";
 }
 
+/** The folder a row's actions and counts use. The page of a label mixes mail from several. */
+function rowFolder(config: MessageFolderConfig, message: Message): MessageFolderConfig["folder"] {
+	if (!config.labelId) return config.folder;
+	return message.inInbox ? "inbox" : "archived";
+}
+
+/** Whether the row carries inbound mail. On a label's page its newest message may be the person's own reply. */
+function isInboundRow(config: MessageFolderConfig, message: Message): boolean {
+	if (config.labelId) return !!message.inboundMessageIds?.length;
+	return message.direction === "inbound";
+}
+
 /** Whether the action takes the row out of the folder that is on screen. */
 function removesMessageFromFolder(config: MessageFolderConfig, action: RowMessageAction): boolean {
-	if (action === "archive" || action === "trash") return true;
+	if (action === "trash") return true;
+	if (action === "archive") return !config.labelId;
 	if (action === "inbox") {
 		return config.folder === "archived" || config.folder === "spam" || config.folder === "trash" || !!config.folderId;
 	}
 	if (action === "delete") return config.folder === "trash" || config.folder === "spam";
 	return false;
-}
-
-function getRowMessageIds(message: Message): string[] {
-	return message.threadMessageIds ?? [message.id];
 }
 
 /** Whether the browser is still showing this message in this folder's reader. */
@@ -242,14 +252,16 @@ function MessageListRowComponent({
 		[message, read, starred, threadUnread],
 	);
 	const unread = isMessageListRowUnread(rowMessage);
-	const draggable = config.folder === "inbox" && message.direction === "inbound";
-	const party = getMessageParty(rowMessage, config.folder, currentAccountName, t);
-	const preview = getMessagePreview(rowMessage, config.folder, t);
+	const folder = rowFolder(config, message);
+	const draggable = config.folder === "inbox" && isInboundRow(config, message);
+	// The newest message of a label row may be the person's own reply; the sender column still reads as sent mail.
+	const party = getMessageParty(rowMessage, config.labelId && message.direction === "outbound" ? "sent" : folder, currentAccountName, t);
+	const preview = getMessagePreview(rowMessage, folder, t);
 	const href = `${config.hrefPrefix}/${message.id}`;
 	const navigation = useMessageNavigation(href, rowMessage);
 
 	// Which folder counts a read flip on this row moves; see unreadDeltas.
-	const rowDeltas = useCallback((flip: number) => unreadDeltas({ folder: config.folder, folderId: config.folderId, mode: promotionMode, category: message.category }, flip), [config.folder, config.folderId, promotionMode, message.category]);
+	const rowDeltas = useCallback((flip: number) => unreadDeltas({ folder, folderId: config.folderId, mode: promotionMode, category: message.category }, flip), [folder, config.folderId, promotionMode, message.category]);
 
 	const runRowAction = useCallback(async (action: RowMessageAction) => {
 		const previousRead = read;
@@ -286,7 +298,7 @@ function MessageListRowComponent({
 		? <span className="ms-2 inline-flex shrink-0 items-center rounded-md bg-amber-50 px-1.5 text-[11px] font-medium leading-5 text-amber-800 ring-1 ring-inset ring-amber-200">{t("promotions.chip")}</span>
 		: null;
 
-	const swipeable = compact && (config.folder === "inbox" || config.folder === "snoozed") && message.direction === "inbound";
+	const swipeable = compact && (config.folder === "inbox" || config.folder === "snoozed") && isInboundRow(config, message);
 
 	/** Shift-click on a row selects every row back to the last one clicked. */
 	function onShiftClick(event: MouseEvent<HTMLAnchorElement>) {
@@ -338,7 +350,7 @@ function MessageListRowComponent({
 				onMouseDown={onRowMouseDown}
 				onDragStart={(event) => {
 					if (!draggable) return;
-					setMessageDragData(event.dataTransfer, { messageIds: dragMessageIds ?? message.threadMessageIds ?? [message.id] });
+					setMessageDragData(event.dataTransfer, { messageIds: dragMessageIds ?? getRowDragMessageIds(message) });
 				}}
 			>
 				<Checkbox
@@ -389,10 +401,10 @@ function MessageListRowComponent({
 						{preview}
 					</span>
 				</Link>
-				{showCompactRowActions && supportsRowActions(config.folder) && message.direction === "inbound" && (
+				{showCompactRowActions && supportsRowActions(folder) && isInboundRow(config, message) && (
 					<MessageListRowActions
 						message={rowMessage}
-						folder={config.folder}
+						folder={folder}
 						folderId={config.folderId}
 						onAction={runRowAction}
 						compact
@@ -511,7 +523,7 @@ function MessageListRowComponent({
 			onMouseDown={onRowMouseDown}
 			onDragStart={(event) => {
 				if (!draggable) return;
-				setMessageDragData(event.dataTransfer, { messageIds: dragMessageIds ?? message.threadMessageIds ?? [message.id] });
+				setMessageDragData(event.dataTransfer, { messageIds: dragMessageIds ?? getRowDragMessageIds(message) });
 			}}
 		>
 			<Checkbox
@@ -521,10 +533,10 @@ function MessageListRowComponent({
 				aria-label={t("list.selectFrom", { sender: party })}
 			/>
 			{content}
-			{supportsRowActions(config.folder) && message.direction === "inbound" && (
+			{supportsRowActions(folder) && isInboundRow(config, message) && (
 				<MessageListRowActions
 					message={rowMessage}
-					folder={config.folder}
+					folder={folder}
 					folderId={config.folderId}
 					onAction={runRowAction}
 					onSnoozeChange={onSnoozeChange}
@@ -615,6 +627,7 @@ export function MessageFolderPage({
 		read: readFilter,
 		group: grouped ? "thread" as const : undefined,
 		labelId: config.labelId,
+		anyFolder: !!config.labelId,
 	};
 	useEffect(() => {
 		if (!mailboxesLoading || config.folder !== "inbox" || config.folderId) return;
@@ -627,6 +640,7 @@ export function MessageFolderPage({
 			read: readFilter,
 			group: grouped ? "thread" : undefined,
 			labelId: config.labelId,
+			anyFolder: !!config.labelId,
 		});
 		void fetchMessageList(params).catch(() => {});
 	}, [config.folder, config.folderId, config.labelId, grouped, lazy, mailboxesLoading, offset, query, readFilter]);
@@ -731,7 +745,23 @@ export function MessageFolderPage({
 			ids.flatMap((id) => getRowMessageIds(messages.find((message) => message.id === id) ?? { id } as Message)),
 		[messages],
 	);
-	const selectedDragIds = useMemo(() => expandSelectedIds(selectedIds), [expandSelectedIds, selectedIds]);
+	const expandActionIds = useCallback(
+		(ids: string[], action: RowMessageAction | BulkMessageAction) =>
+			ids.flatMap((id) => {
+				const message = messages.find((item) => item.id === id);
+				return message ? getRowActionMessageIds(message, action) : [id];
+			}),
+		[messages],
+	);
+	const expandDragIds = useCallback(
+		(ids: string[]) =>
+			ids.flatMap((id) => {
+				const message = messages.find((item) => item.id === id);
+				return message ? getRowDragMessageIds(message) : [id];
+			}),
+		[messages],
+	);
+	const selectedDragIds = useMemo(() => expandDragIds(selectedIds), [expandDragIds, selectedIds]);
 
 	// A split-layout list keeps this state in MessageSplitLayout, which resets
 	// it when the list view changes. Standalone lists (drafts) own it here.
@@ -798,7 +828,7 @@ export function MessageFolderPage({
 			const next = new Map(current.map((item) => [item.id, item]));
 			for (const message of rows) {
 				if (!selected) next.delete(message.id);
-				else if (!next.has(message.id)) next.set(message.id, { id: message.id, read: message.read && !(message.threadUnread ?? 0), threadMessageIds: message.threadMessageIds });
+				else if (!next.has(message.id)) next.set(message.id, { id: message.id, read: message.read && !(message.threadUnread ?? 0), threadMessageIds: message.threadMessageIds, inboundMessageIds: message.inboundMessageIds });
 			}
 			return Array.from(next.values());
 		});
@@ -806,7 +836,7 @@ export function MessageFolderPage({
 
 	const handleMessageAction = useCallback((messageId: string, action: RowMessageAction) => {
 		setActionError(null);
-		const affectedIds = expandSelectedIds([messageId]);
+		const affectedIds = expandActionIds([messageId], action);
 		return runBulkMessageAction(affectedIds, action, action !== "read" && action !== "unread").then(() => {
 			const currentSelectedMessageId = selectedMessageIdRef.current;
 			if (!currentSelectedMessageId || !removesMessageFromFolder(config, action)) return;
@@ -816,7 +846,7 @@ export function MessageFolderPage({
 			setActionError(error instanceof PartialDeleteError ? t("actions.error.deleteSkipped") : t("actions.error.update"));
 			throw error;
 		});
-	}, [config, expandSelectedIds, router, t]);
+	}, [config, expandActionIds, router, t]);
 
 	const handleSnoozeChange = useCallback((messageId: string, snoozed: boolean) => {
 		const currentSelectedMessageId = selectedMessageIdRef.current;
@@ -836,7 +866,7 @@ export function MessageFolderPage({
 
 			const next = new Map(current.map((message) => [message.id, message]));
 			for (const message of rows) {
-				next.set(message.id, { id: message.id, read: message.read && !(message.threadUnread ?? 0), threadMessageIds: message.threadMessageIds });
+				next.set(message.id, { id: message.id, read: message.read && !(message.threadUnread ?? 0), threadMessageIds: message.threadMessageIds, inboundMessageIds: message.inboundMessageIds });
 			}
 			return Array.from(next.values());
 		});
@@ -901,7 +931,7 @@ export function MessageFolderPage({
 			: messages
 				.filter((message) => selectedIdSet.has(message.id))
 				.reduce<UnreadDeltas | null>((total, message) => mergeUnreadDeltas(total, unreadDeltas(
-					{ folder: config.folder, folderId: config.folderId, mode: getPromotionMode(message), category: message.category },
+					{ folder: rowFolder(config, message), folderId: config.folderId, mode: getPromotionMode(message), category: message.category },
 					getUnreadFlipCount(message, readValue) * (readValue ? -1 : 1),
 				)), null);
 		if (readValue !== null) {
@@ -914,7 +944,7 @@ export function MessageFolderPage({
 			if (countsDelta) dispatchMessageCountsDelta(countsDelta);
 		}
 		try {
-			await runBulkMessageAction(expandSelectedIds(selectedIds), action, true, folderId);
+			await runBulkMessageAction(expandActionIds(selectedIds, action), action, true, folderId);
 			setSelectedMessages([]);
 		} catch (error) {
 			if (readValue !== null) {

@@ -7,7 +7,7 @@ import { getCurrentUser } from "@mailflare/plugin-sdk/host/lib/auth/cookies";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { scheduledMessageCondition } from "@mailflare/plugin-sdk/host/lib/email/scheduled";
 import { draftsVisibleTo } from "@mailflare/plugin-sdk/host/lib/email/draft-access";
-import { countInboxLabels } from "@mailflare/plugin-sdk/host/lib/labels/service";
+import { countLabels } from "@mailflare/plugin-sdk/host/lib/labels/service";
 import { activePromotionModes, applyPromotionCounts, buildMessageCounts } from "./utils";
 import { loadPromotionModes } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
 import { getMailboxAccessLevel, listAccessibleMailboxIds } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
@@ -71,7 +71,7 @@ async function getHandler(request: Request) {
 				messages.starred,
 				messages.snoozedUntil,
 			),
-		countInboxLabels(db, and(...conditions)!),
+		countLabels(db, and(...conditions)!),
 		loadPromotionModes(db, mailboxIds),
 	]);
 

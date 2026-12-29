@@ -6,7 +6,7 @@ import { applyPendingToMessages, getKnownThreadUnread, subscribePendingOverlay }
 import type { ThreadUnreadTarget } from "@mailflare/plugin-sdk/host/lib/messages/field-store";
 import { registerMessageRefresh } from "@mailflare/plugin-sdk/host/hooks/message-refresh";
 import { getRestoredRowsForList, rememberRemovedRow, updateRemovedRows, type RestoredRow } from "@mailflare/plugin-sdk/host/lib/messages/membership-store";
-import { getListMembershipKey, messageMatchesFolder, type MessageMembershipFields } from "@mailflare/plugin-sdk/host/lib/messages/list-membership";
+import { getListMembershipKey, messageMatchesFolder, type MessageListView, type MessageMembershipFields } from "@mailflare/plugin-sdk/host/lib/messages/list-membership";
 import {
 	clearMessageCountsCache,
 	clearMessageListCache,
@@ -186,7 +186,7 @@ function targetMembership(
 function getRemovedMessageIds(
 	detail: MessagesChangedDetail,
 	messages: Message[],
-	folder: MessageFolder,
+	folder: MessageListView,
 	folderId: string | null | undefined,
 	now: number,
 ): Set<string> {
@@ -339,7 +339,7 @@ export function useMessages(
 		function patchRemovedState(event: Event) {
 			const detail = (event as CustomEvent<MessagesChangedDetail>).detail;
 			if (detail?.kind !== "removed" || !detail.messageIds?.length) return;
-			const ids = getRemovedMessageIds(detail, listRef.current.messages, folder, folderId, Date.now());
+			const ids = getRemovedMessageIds(detail, listRef.current.messages, filters?.labelId && filters?.anyFolder ? "label" : folder, folderId, Date.now());
 			if (ids.size === 0) {
 				// The optimistic prune already removed the row; the committed state
 				// still has to update its tombstone for an exact rollback.
@@ -408,7 +408,7 @@ export function useMessages(
 			unsubscribePending();
 			if (refreshTimer) window.clearTimeout(refreshTimer);
 		};
-	}, [enabled, filters?.group, filters?.labelId, filters?.limit, filters?.offset, filters?.query, filters?.read, filters?.title, folder, folderId, mailboxId]);
+	}, [enabled, filters?.anyFolder, filters?.group, filters?.labelId, filters?.limit, filters?.offset, filters?.query, filters?.read, filters?.title, folder, folderId, mailboxId]);
 
 	return { messages: list.messages, unreadCount, isLoading, total: list.total, messageTotal: list.messageTotal, limit: list.limit, offset: list.offset, updateMessages };
 }

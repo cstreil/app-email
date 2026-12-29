@@ -638,10 +638,19 @@ async function renderFolderPage({ config = inboxFolderConfig, selectedMessageId,
 	globalThis.__grouped = grouped;
 	globalThis.__testMessages = messages ?? [listMessage("m1"), listMessage("m2")];
 	globalThis.__pushedPaths = [];
+	globalThis.__actionRequests = [];
 	globalThis.__rowSnoozeCallbacks = {};
 	globalThis.__deferredAction = null;
 	globalThis.fetch = async (input, init) => {
 		if (globalThis.__deferredAction) await globalThis.__deferredAction.promise;
+		const url = typeof input === "string" ? input : input.url;
+		if (url.includes("/api/messages/actions")) {
+			try {
+				globalThis.__actionRequests.push(JSON.parse(String(init?.body ?? "{}")));
+			} catch {
+				globalThis.__actionRequests.push({});
+			}
+		}
 		return actionApiResponse(input, init);
 	};
 
@@ -902,6 +911,30 @@ test("archiving a conversation row closes the reader when the open message is in
 		await new Promise((resolve) => setTimeout(resolve, 0));
 	});
 	assert.deepEqual(globalThis.__pushedPaths, ["/inbox"], "the whole row leaves the folder with the open thread member");
+});
+
+test("archiving a label conversation sends only its inbound messages", async (t) => {
+	const labelConfig = { ...inboxFolderConfig, labelId: "orders", hrefPrefix: "/labels/orders", title: "Orders", emptyText: "No emails with this label" };
+	const page = await renderFolderPage({
+		config: labelConfig,
+		grouped: true,
+		messages: [listMessage("out", {
+			direction: "outbound",
+			status: "sent",
+			threadMessageIds: ["out", "in", "arch"],
+			inboundMessageIds: ["in", "arch"],
+			inInbox: true,
+		})],
+	});
+	t.after(page.cleanup);
+
+	const actions = rowActions(page.container, "out");
+	assert.ok(actions, "a label conversation whose newest message is our reply still offers actions");
+	await act(async () => {
+		actions.querySelector('[aria-label="stub-archive"]').click();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	});
+	assert.deepEqual(globalThis.__actionRequests.map((request) => request.messageIds), [["in", "arch"]]);
 });
 
 test("snooze changes close the reader only when the row leaves snoozed or inbox", async (t) => {

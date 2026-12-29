@@ -37,10 +37,12 @@ function requestedIds(patch: Record<string, unknown>, current: string[]): { ids:
  * What a patch of `mailboxIds` does to a message that carries `labels`.
  *
  * A message is in one system mailbox and carries any number of labels, and a label belongs to the
- * conversation. Three requests are read the way the web app acts rather than to the letter, and the
+ * conversation. Some requests are read as a person means them rather than to the letter, and the
  * answer then carries the ids the message really has (RFC 8620 §5.3):
- *  - only labels: they are applied and the mail stays where it is. From Trash or Spam it returns, as
- *    it would otherwise be deleted although the person just filed it;
+ *  - only labels: the mail was moved to a label, so it leaves the inbox for the archive, as in Gmail.
+ *    It leaves Trash and Spam too, where it would be deleted although the person just filed it;
+ *  - a patch that adds a system mailbox and does not remove the current one: a move to the new one. A
+ *    client that has not yet heard that its move to a label archived the mail undoes it this way;
  *  - a whole set that names another system mailbox and no label: a move by a client that knows one
  *    mailbox per message. The labels stay, or archiving one mail would strip its conversation;
  *  - a move to Trash or Spam: the labels stay with the conversation, though the mail does not show them there.
@@ -51,8 +53,10 @@ export function resolveMailboxPatch(row: MessageRow, labels: string[], patch: Re
 	const requested = requestedIds(patch, current);
 	if (!requested) return null;
 
+	// Mail filed under `folder_id` (before labels, or by a snooze or undo) is in no system mailbox until it moves.
+	const from = row.folderId ? null : statusToRole(row.status);
 	const wanted = new Set<string>();
-	const roles: SystemRole[] = [];
+	let roles: SystemRole[] = [];
 	for (const id of requested.ids) {
 		const ref = decodeMailboxRef(id);
 		if (!ref || !accessible.has(ref.mailboxId)) return invalid("Unknown mailbox");
@@ -61,15 +65,14 @@ export function resolveMailboxPatch(row: MessageRow, labels: string[], patch: Re
 		if (ref.kind === "role") roles.push(ref.role);
 		else wanted.add(ref.folderId);
 	}
+	if (roles.length > 1 && !requested.whole) roles = roles.filter((role) => role !== from);
 	if (roles.length > 1) return invalid("A message belongs to one system mailbox");
 	if (requested.ids.length === 0) return invalid("A message belongs to at least one mailbox");
 
 	const asked = Object.fromEntries(requested.ids.map((id) => [id, true]));
 	if (sameIds(Object.keys(asked), current)) return { add: [], remove: [] };
 
-	// Mail filed under `folder_id` (before labels, or by a snooze or undo) is in no system mailbox until it moves.
-	const from = row.folderId ? null : statusToRole(row.status);
-	const target = roles[0] ?? (from && roleShowsLabels(from) ? from : restoredRole(row));
+	const target = roles[0] ?? (from && from !== "inbox" && roleShowsLabels(from) ? from : filedRole(row));
 	const moved = target !== from;
 	if (moved && target === "sent" && row.direction === "inbound") return invalid("Received mail cannot be moved to Sent");
 
@@ -83,10 +86,10 @@ export function resolveMailboxPatch(row: MessageRow, labels: string[], patch: Re
 	return { ...(moved ? { role: target } : {}), add, remove, ...(sameIds(Object.keys(asked), Object.keys(actual)) ? {} : { actual }) };
 }
 
-/** Where mail goes that leaves Trash, Spam or an old folder for a label. A private draft was never sent, so it returns to Drafts. */
-function restoredRole(row: MessageRow): SystemRole {
+/** Where mail goes that leaves the inbox, Trash, Spam or an old folder for a label. A private draft was never sent, so it returns to Drafts. */
+function filedRole(row: MessageRow): SystemRole {
 	if (row.status === "draft" || row.privateDraft) return "drafts";
-	return row.direction === "outbound" ? "sent" : "inbox";
+	return row.direction === "outbound" ? "sent" : "archive";
 }
 
 function sameIds(a: string[], b: string[]): boolean {

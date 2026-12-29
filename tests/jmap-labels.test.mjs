@@ -77,13 +77,31 @@ test("adding and removing a label changes the whole conversation and moves nothi
 	assert.deepEqual(await changed(since), ["a1", "a2", "a3"]);
 });
 
-test("a move to a label applies it and the mail stays in the inbox", async (t) => {
+test("a move to a label archives the mail, whether a client sends the whole set or a patch", async (t) => {
 	const { boxes, update, query } = await setup(t);
-	const result = await update("b1", { mailboxIds: { [ORDERS]: true } });
-	assert.deepEqual(result.updated.b1, { mailboxIds: { [INBOX]: true, [ORDERS]: true } });
-	assert.deepEqual(await boxes("b1"), [ORDERS, INBOX].sort());
-	assert.deepEqual(await query({ inMailbox: INBOX }), ["a1", "a2", "b1"]);
-	assert.deepEqual((await update("b1", { mailboxIds: { [INBOX]: true } })).updated, { b1: null }, "back to the inbox takes the label off");
+	const whole = await update("b1", { mailboxIds: { [ORDERS]: true } });
+	assert.deepEqual(whole.updated.b1, { mailboxIds: { [ARCHIVE]: true, [ORDERS]: true } });
+	const patch = await update("a1", { [`mailboxIds/${ORDERS}`]: true, [`mailboxIds/${INBOX}`]: null });
+	assert.deepEqual(patch.updated.a1, { mailboxIds: { [ARCHIVE]: true, [ORDERS]: true } });
+	assert.deepEqual(await boxes("a1"), [ORDERS, ARCHIVE].sort());
+	assert.deepEqual(await boxes("a2"), [ORDERS, INBOX].sort(), "the label is the conversation's, the move is the message's");
+	assert.deepEqual(await query({ inMailbox: INBOX }), ["a2"]);
+	assert.deepEqual(await query({ inMailbox: ORDERS }), ["a1", "a2", "a3", "b1"]);
+});
+
+test("a labelled mail that leaves the inbox is archived, and sent mail stays in Sent", async (t) => {
+	const { boxes, update } = await setup(t, { extra: label("orders", "t1") });
+	assert.deepEqual((await update("a1", { [`mailboxIds/${INBOX}`]: null })).updated.a1, { mailboxIds: { [ARCHIVE]: true, [ORDERS]: true } });
+	await update("a3", { mailboxIds: { [URGENT]: true } });
+	assert.deepEqual(await boxes("a3"), [URGENT, SENT].sort());
+	assert.deepEqual(await boxes("a1"), [URGENT, ARCHIVE].sort());
+});
+
+test("a move to a label can be undone by a client that does not know of the archive yet", async (t) => {
+	const { boxes, update } = await setup(t);
+	await update("b1", { [`mailboxIds/${ORDERS}`]: true, [`mailboxIds/${INBOX}`]: null });
+	const undone = await update("b1", { [`mailboxIds/${INBOX}`]: true, [`mailboxIds/${ORDERS}`]: null });
+	assert.deepEqual(undone.updated.b1, { mailboxIds: { [INBOX]: true } });
 	assert.deepEqual(await boxes("b1"), [INBOX]);
 });
 
@@ -106,9 +124,9 @@ test("trashed mail shows no labels, keeps them for the conversation, and returns
 	assert.deepEqual(await query({ inMailboxOtherThan: [TRASH] }), ["a2", "a3", "b1"]);
 	assert.deepEqual((await totals())[ORDERS], [2, 1]);
 	const back = await update("a1", { mailboxIds: { [URGENT]: true } });
-	assert.deepEqual(back.updated.a1, { mailboxIds: { [INBOX]: true, [ORDERS]: true, [URGENT]: true } });
-	assert.deepEqual(await boxes("a1"), [ORDERS, URGENT, INBOX].sort());
-	assert.equal(sqlite.prepare("SELECT status FROM messages WHERE id = 'a1'").get().status, "received");
+	assert.deepEqual(back.updated.a1, { mailboxIds: { [ARCHIVE]: true, [ORDERS]: true, [URGENT]: true } });
+	assert.deepEqual(await boxes("a1"), [ORDERS, URGENT, ARCHIVE].sort());
+	assert.equal(sqlite.prepare("SELECT status FROM messages WHERE id = 'a1'").get().status, "archived");
 });
 
 test("inMailboxOtherThan matches mail that is also in a mailbox outside the list", async (t) => {
@@ -140,6 +158,7 @@ test("a delegate may label but not move, and a read-only reader may do neither",
 	const delegate = await setup(t, { permission: "send_on_behalf" });
 	assert.deepEqual((await delegate.update("b1", { [`mailboxIds/${ORDERS}`]: true })).updated, { b1: null });
 	assert.equal((await delegate.update("b1", { mailboxIds: { [ARCHIVE]: true, [ORDERS]: true } })).notUpdated.b1.type, "forbidden");
+	assert.equal((await delegate.update("b1", { mailboxIds: { [ORDERS]: true } })).notUpdated.b1.type, "forbidden", "a move to a label archives");
 	const reader = await setup(t, { permission: "read_only" });
 	assert.equal((await reader.update("b1", { [`mailboxIds/${ORDERS}`]: true })).notUpdated.b1.type, "forbidden");
 	assert.equal(reader.sqlite.prepare("SELECT count(*) AS n FROM conversation_labels").get().n, 0);

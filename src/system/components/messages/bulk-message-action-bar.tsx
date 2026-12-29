@@ -12,6 +12,7 @@ import { confirmDestructive } from "@mailflare/plugin-sdk/host/components/ui/con
 import { PartialDeleteError, getPermanentDeleteConfirmText } from "@mailflare/plugin-sdk/host/lib/messages/permanent-delete-utils";
 import { runBulkMessageAction } from "@mailflare/plugin-sdk/host/components/messages/utils";
 import { setConversationLabel } from "../../lib/labels/client";
+import { getRowActionMessageIds } from "./message-row-ids-utils";
 
 /**
  * Bulk actions for a selection whose messages are listed in the split-view
@@ -31,7 +32,7 @@ export function BulkMessageActionBar({
 	async function runAction(action: BulkMessageAction, folderId?: string) {
 		if (selectedMessages.length === 0) return;
 		// A conversation row stands for every message of its thread in this folder.
-		const ids = selectedMessages.flatMap((message) => message.threadMessageIds ?? [message.id]);
+		const ids = selectedMessages.flatMap((message) => getRowActionMessageIds(message, action));
 		if (action === "delete" && !await confirmDestructive(getPermanentDeleteConfirmText(ids.length, t))) return;
 
 		setPending(true);

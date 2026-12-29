@@ -48,7 +48,6 @@ import { useMessageCounts } from "@mailflare/plugin-sdk/host/hooks/use-message-c
 import { hasActivePromotions } from "@mailflare/plugin-sdk/host/lib/promotions/ui-utils";
 import { AUTH_SESSION_CHANGED_EVENT, authFetch } from "@mailflare/plugin-sdk/host/lib/auth/client";
 import { getMailboxFolders, invalidateFolderCache } from "@mailflare/plugin-sdk/host/lib/folders/client";
-import { setConversationLabel } from "../lib/labels/client";
 import {
   DEFAULT_FOLDER_COLOR,
   FOLDER_COLOR_OPTIONS,
@@ -58,6 +57,7 @@ import { NavItem } from "@mailflare/plugin-sdk/host/components/components-nav";
 import type { NavLink } from "@mailflare/plugin-sdk/host/components/components-nav-types";
 import type { CustomFolder } from "./dashboard-nav-types";
 import {
+  dropMessagesOnLabel,
   getFolderNavCount,
   moveMessagesToSystemFolder,
 } from "./dashboard-nav-utils";
@@ -472,7 +472,7 @@ export function DashboardNav({ className }: { className?: string }) {
                   iconColor: folder.color,
                   count: counts.customFolders[folder.id]?.unread,
                   onMessageDrop: (messageIds: string[]) => {
-                    void Promise.all(messageIds.map((messageId) => setConversationLabel(messageId, folder.id, true))).catch(() => {});
+                    void dropMessagesOnLabel(messageIds, folder.id, pathname).catch(() => {});
                   },
                 }}
               />
