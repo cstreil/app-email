@@ -24,6 +24,13 @@ export function decodeMailboxRef(id: string): MailboxRef | null {
 	return null;
 }
 
+/** Statuses that show no labels: as in Gmail, mail in Trash or Spam is there alone, so a label never lists deleted mail. */
+export const LABELLESS_STATUSES = ["trash", "spam"] as const;
+
+export function roleShowsLabels(role: SystemRole): boolean {
+	return role !== "trash" && role !== "junk";
+}
+
 /** Blob ids name either a stored attachment, a message's raw MIME, or a client upload. */
 export function attachmentBlobId(attachmentId: string): string {
 	return `att${SEP}${attachmentId}`;

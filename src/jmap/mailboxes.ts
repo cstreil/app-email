@@ -1,11 +1,13 @@
 import { isArgumentObject, responseMap } from "./request-utils";
-import { and, count, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, count, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { mailboxChangesSince } from "./changes";
-import { folders, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { conversationLabels, folders, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
+import { hasLabelId, labelledMessages } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
 import { draftsVisibleTo } from "@mailflare/plugin-sdk/host/lib/email/draft-access";
 import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { JmapError } from "./errors";
-import { decodeMailboxRef, encodeMailboxRef, roleToStatus, SYSTEM_ROLES } from "./ids";
+import { decodeMailboxRef, encodeMailboxRef, LABELLESS_STATUSES, roleToStatus, SYSTEM_ROLES } from "./ids";
 import { getMailboxState } from "./state";
 import type { AccessibleMailbox, JmapContext, JmapMethodHandler, SystemRole } from "./types";
 import { listFoldersByMailbox, listJmapMailboxes } from "./access";
@@ -30,7 +32,7 @@ type Counts = { total: number; unread: number };
 async function loadCounts(ctx: JmapContext, mailboxIds: string[]): Promise<ReadonlyMap<string, Counts>> {
 	// The grouped scan reads every message of the mailboxes, and clients ask for it on every poll.
 	// Cached as entries: the stored layer keeps JSON.
-	return new Map(await cachedForState(ctx, `mailbox-counts\n${[...mailboxIds].sort().join(",")}`, async () => [...(await scanCounts(ctx, mailboxIds))]));
+	return new Map(await cachedForState(ctx, `mailbox-counts:v2\n${[...mailboxIds].sort().join(",")}`, async () => [...(await scanCounts(ctx, mailboxIds))]));
 }
 
 async function scanCounts(ctx: JmapContext, mailboxIds: string[]): Promise<Map<string, Counts>> {
@@ -62,7 +64,45 @@ async function scanCounts(ctx: JmapContext, mailboxIds: string[]): Promise<Map<s
 		const role = statusRole(row.status);
 		if (role) add(encodeMailboxRef({ kind: "role", mailboxId: row.mailboxId, role }), row);
 	}
+	for (const row of await scanLabelCounts(ctx, mailboxIds)) {
+		if (row.mailboxId) add(encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId: row.labelId }), row);
+	}
 	return result;
+}
+
+/** The query binds the mailbox ids next to the draft filter, and D1 allows 100 parameters per statement. */
+const LABEL_COUNT_BATCH = 50;
+
+/** Messages per label. Mail that is also filed under the label's old folder is already counted there. */
+async function scanLabelCounts(ctx: JmapContext, mailboxIds: string[]) {
+	const rows: Array<{ mailboxId: string | null; labelId: string; total: number; unread: number }> = [];
+	// UNION drops a message matched both by its thread id and by its own id.
+	const pairs = labelledMessages(sql`${conversationLabels.folderId} AS label_id, ${messages.id} AS message_id`, undefined, sql`UNION`);
+	try {
+		for (let offset = 0; offset < mailboxIds.length; offset += LABEL_COUNT_BATCH) {
+			rows.push(...(await ctx.db
+				.select({
+					mailboxId: messages.mailboxId,
+					labelId: sql<string>`labelled.label_id`,
+					total: count(),
+					unread: sql<number>`sum(case when not ${messages.read} and ${messages.direction} = 'inbound' then 1 else 0 end)`,
+				})
+				.from(sql`(${pairs}) AS labelled`)
+				.crossJoin(messages)
+				.where(and(
+					eq(messages.id, sql`labelled.message_id`),
+					inArray(messages.mailboxId, mailboxIds.slice(offset, offset + LABEL_COUNT_BATCH)),
+					notInArray(messages.status, [...LABELLESS_STATUSES]),
+					or(isNull(messages.folderId), ne(messages.folderId, sql`labelled.label_id`)),
+					draftsVisibleTo(ctx.auth.userId),
+				))
+				.groupBy(messages.mailboxId, sql`labelled.label_id`)));
+		}
+	} catch (error) {
+		if (isMissingTableError(error)) return [];
+		throw error;
+	}
+	return rows;
 }
 
 function statusRole(status: string): SystemRole | null {
@@ -284,7 +324,9 @@ export const mailboxSet: JmapMethodHandler = async (ctx, args) => {
 			await ctx.db.update(messages).set({ status: "trash", folderId: null }).where(and(eq(messages.folderId, ref.folderId), eq(messages.mailboxId, mailbox.id)));
 		} else {
 			const [inUse] = await ctx.db.select({ n: count() }).from(messages).where(and(eq(messages.folderId, ref.folderId), eq(messages.mailboxId, mailbox.id), isNull(messages.snoozedUntil)));
-			if ((inUse?.n ?? 0) > 0) {
+			// Deleting the label takes it off every conversation, so a client has to ask for that.
+			const [labelled] = await ctx.db.select({ id: messages.id }).from(messages).where(and(eq(messages.mailboxId, mailbox.id), notInArray(messages.status, [...LABELLESS_STATUSES]), hasLabelId(ref.folderId))).limit(1);
+			if ((inUse?.n ?? 0) > 0 || labelled) {
 				notDestroyed[id] = { type: "mailboxHasEmail" };
 				continue;
 			}

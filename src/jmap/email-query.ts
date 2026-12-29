@@ -1,24 +1,44 @@
-import { aliasedTable, and, asc, desc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, ne, not, or, sql } from "drizzle-orm";
+import { aliasedTable, and, asc, desc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, ne, not, notInArray, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
-import { mailboxPromotionSettings, messageAttachments, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { conversationLabels, mailboxPromotionSettings, messageAttachments, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { hasLabelId, labelledMessages } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
 import { concatText, containsLike, escapeLike, insensitiveLike as like, matchEverything, matchNothing } from "@mailflare/plugin-sdk/host/db/sql";
 import { KEYWORD_DRAFT, KEYWORD_FLAGGED, KEYWORD_PROMOTION, KEYWORD_SEEN } from "./constants";
 import { invalidArguments, unsupportedFilter } from "./errors";
 import { normalizeMessageId } from "@mailflare/plugin-sdk/host/lib/email/threading";
-import { decodeMailboxRef, roleToStatus } from "./ids";
+import { decodeMailboxRef, LABELLESS_STATUSES, roleToStatus } from "./ids";
 import type { Comparator, Filter, FilterCondition, MailboxRef } from "./types";
+
+const showsLabels = notInArray(messages.status, [...LABELLESS_STATUSES]);
 
 /** The SQL predicate for "is in this JMAP Mailbox". */
 export function mailboxRefCondition(ref: MailboxRef): SQL {
 	const base = eq(messages.mailboxId, ref.mailboxId);
 	if (ref.kind === "account") return base;
 	// isNotNull keeps the predicate false rather than NULL for unfiled rows, so a
-	// negated folder condition (inMailboxOtherThan, NOT) still matches them.
-	if (ref.kind === "folder") return and(base, isNotNull(messages.folderId), eq(messages.folderId, ref.folderId))!;
+	// negated folder condition (NOT) still matches them.
+	if (ref.kind === "folder") return and(base, or(and(isNotNull(messages.folderId), eq(messages.folderId, ref.folderId)), and(showsLabels, hasLabelId(ref.folderId))))!;
 	const status = roleToStatus(ref.role);
 	if (ref.role === "inbox") return and(base, eq(messages.status, status), isNull(messages.folderId))!;
 	if (ref.role === "sent") return and(base, inArray(messages.status, ["sent", "queued", "failed"]), isNull(messages.folderId))!;
 	return and(base, eq(messages.status, status), isNull(messages.folderId))!;
+}
+
+/**
+ * RFC 8621 §4.4.1 `inMailboxOtherThan`: the message is in at least one mailbox that is not listed, so
+ * labelled inbox mail still matches when only its label (or only the inbox) is listed. `refs` are the
+ * listed mailboxes of one address; mail of other addresses always matches.
+ */
+function outsideMailboxes(mailboxId: string, refs: MailboxRef[]): SQL {
+	const base = eq(messages.mailboxId, mailboxId);
+	if (refs.some((ref) => ref.kind === "account")) return not(base);
+	const listedFolders = refs.flatMap((ref) => (ref.kind === "folder" ? [ref.folderId] : []));
+	const listedRoles = refs.filter((ref) => ref.kind === "role").map(mailboxRefCondition);
+	const inUnlistedRole = listedRoles.length ? and(isNull(messages.folderId), not(or(...listedRoles)!)) : isNull(messages.folderId);
+	const inUnlistedFolder = listedFolders.length ? and(isNotNull(messages.folderId), notInArray(messages.folderId, listedFolders)) : isNotNull(messages.folderId);
+	const unlistedLabel = and(eq(conversationLabels.mailboxId, mailboxId), listedFolders.length ? notInArray(conversationLabels.folderId, listedFolders) : undefined)!;
+	const hasUnlistedLabel = and(showsLabels, inArray(messages.id, sql`(${labelledMessages(sql`${messages.id}`, unlistedLabel)})`));
+	return or(not(base), inUnlistedRole, inUnlistedFolder, hasUnlistedLabel)!;
 }
 
 type MessagesTable = typeof messages;
@@ -88,10 +108,12 @@ function conditionToSql(condition: FilterCondition, accessible: Set<string>, vie
 		parts.push(mailboxRefCondition(ref));
 	}
 	if (condition.inMailboxOtherThan) {
+		const listed = new Map<string, MailboxRef[]>();
 		for (const id of condition.inMailboxOtherThan) {
 			const ref = decodeMailboxRef(id);
-			if (ref && accessible.has(ref.mailboxId)) parts.push(not(mailboxRefCondition(ref)));
+			if (ref && accessible.has(ref.mailboxId)) listed.set(ref.mailboxId, [...(listed.get(ref.mailboxId) ?? []), ref]);
 		}
+		for (const [mailboxId, refs] of listed) parts.push(outsideMailboxes(mailboxId, refs));
 	}
 	if (condition.before) parts.push(lt(messages.createdAt, new Date(condition.before)));
 	if (condition.after) parts.push(gte(messages.createdAt, new Date(condition.after)));

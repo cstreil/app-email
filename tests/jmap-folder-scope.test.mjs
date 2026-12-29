@@ -48,8 +48,9 @@ test("moving an email into a folder of another mailbox is refused", async (t) =>
 	const unknown = await app.emailSet(context(db, env), { update: { "m-own": { mailboxIds: { "mb-delegate~f~nope": true } } } });
 	assert.ok(unknown.notUpdated["m-own"], "unknown folder refused");
 	const own = await app.emailSet(context(db, env), { update: { "m-own": { mailboxIds: { "mb-delegate~f~f-own": true } } } });
-	assert.deepEqual(own.updated, { "m-own": null });
-	assert.equal(sqlite.prepare("SELECT folder_id FROM messages WHERE id = 'm-own'").get().folder_id, "f-own");
+	assert.deepEqual(own.updated["m-own"], { mailboxIds: { "mb-delegate~inbox": true, "mb-delegate~f~f-own": true } }, "the label is added and the mail stays in the inbox");
+	assert.deepEqual({ ...sqlite.prepare("SELECT status, folder_id FROM messages WHERE id = 'm-own'").get() }, { status: "received", folder_id: null });
+	assert.equal(sqlite.prepare("SELECT folder_id FROM conversation_labels WHERE thread_key = 'm-own'").get().folder_id, "f-own");
 });
 
 test("a read-only sharee cannot rename a folder of the shared mailbox", async (t) => {

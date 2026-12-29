@@ -1,4 +1,4 @@
-import { isArgumentObject, responseMap, validateEmailQueryArguments } from "./request-utils";
+import { isArgumentObject, responseMap, unescapeJsonPointer, validateEmailQueryArguments } from "./request-utils";
 import { and, asc, count, countDistinct, desc, eq, inArray, sql } from "drizzle-orm";
 import { emailChangesSince, threadChangesSince } from "./changes";
 import { folders, messages } from "@mailflare/plugin-sdk/host/db/schema";
@@ -11,9 +11,12 @@ import { resolveThreadId } from "@mailflare/plugin-sdk/host/lib/email/threading"
 import { MAX_ATTACHMENT_COUNT, storeMessageAttachments } from "@mailflare/plugin-sdk/host/lib/email/attachments";
 import { getOutboundAttachmentMaxMb } from "@mailflare/plugin-sdk/host/lib/email/attachment-policy";
 import { deleteMessageWithObjects } from "@mailflare/plugin-sdk/host/lib/email/message-cleanup";
+import { labelsForRows, setConversationLabel } from "@mailflare/plugin-sdk/host/lib/labels/service";
+import { conversationForUser } from "@mailflare/plugin-sdk/host/lib/notes/service";
 import { LIMITS, KEYWORD_FLAGGED, KEYWORD_SEEN } from "./constants";
 import { JmapError, invalidArguments } from "./errors";
-import { decodeBlobId, decodeMailboxRef, roleToStatus } from "./ids";
+import { decodeBlobId, roleToStatus } from "./ids";
+import { resolveMailboxPatch } from "./mailbox-patch";
 import { resolveReplyDraftThread } from "./draft-thread-utils";
 import { buildEmailObject, loadAttachmentsByMessage, resolveHeaderProperty } from "./email-objects";
 import { importFlags, parseReceivedAt, resolveDraftsMailbox } from "./email-import-utils";
@@ -23,7 +26,7 @@ import { cachedForState } from "./state-cache";
 import { loadPromotionModes } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
 import { listAccessibleMailboxIdSet, listJmapMailboxes } from "./access";
 import { deleteUpload, openUpload, readUpload, storeRawDraftMime } from "./blobs";
-import type { Comparator, EmailAddressObject, Filter, JmapContext, JmapMethodHandler, JmapSetError, MailboxRef } from "./types";
+import type { Comparator, EmailAddressObject, Filter, JmapContext, JmapMethodHandler, JmapSetError } from "./types";
 import type { AttachmentContent } from "@mailflare/plugin-sdk/host/lib/email/attachment-types";
 
 type MessageRow = typeof messages.$inferSelect;
@@ -120,6 +123,12 @@ async function promotionModesOf(ctx: JmapContext, rows: Row[]) {
 	return ids.length ? loadPromotionModes(ctx.db, ids) : undefined;
 }
 
+/** The label ids of each row's conversation, by message id. */
+async function labelIdsOf(ctx: JmapContext, rows: Row[]): Promise<Map<string, string[]>> {
+	const labels = await labelsForRows(ctx.db, rows);
+	return new Map(Array.from(labels, ([id, chips]) => [id, chips.map((chip) => chip.id)]));
+}
+
 export const emailGet: JmapMethodHandler = async (ctx, args) => {
 	const ids = args.ids as string[] | null | undefined;
 	if (!ids) throw new JmapError("requestTooLarge", "Email/get needs an explicit list of ids");
@@ -131,10 +140,11 @@ export const emailGet: JmapMethodHandler = async (ctx, args) => {
 	const rows = await loadMessages(ctx, ids);
 	const attachments = await loadAttachmentsByMessage(ctx, rows.map((row) => row.id));
 	const promotionModes = await promotionModesOf(ctx, rows);
+	const labelIds = !properties || properties.includes("mailboxIds") ? await labelIdsOf(ctx, rows) : undefined;
 	const found = new Set<string>();
 	const list = rows.map((row) => {
 		found.add(row.id);
-		const full = buildEmailObject(row, attachments.get(row.id) ?? [], { fetchBodies, maxBodyValueBytes, promotionModes });
+		const full = buildEmailObject(row, attachments.get(row.id) ?? [], { fetchBodies, maxBodyValueBytes, promotionModes, labelIds: labelIds?.get(row.id) });
 		if (!properties) return full;
 		const picked: Record<string, unknown> = { id: row.id };
 		for (const key of properties) {
@@ -146,7 +156,7 @@ export const emailGet: JmapMethodHandler = async (ctx, args) => {
 	return { accountId: ctx.accountId, state: await getEmailState(ctx), list, notFound: ids.filter((id) => !found.has(id)) };
 };
 
-/** Whether an Email/query answer depends on `messages` alone, and so only changes when the state does. */
+/** Whether an Email/query answer depends on messages and labels alone, and so only changes when the state does. */
 function cacheableQuery(args: Record<string, unknown>): boolean {
 	return !JSON.stringify(args.filter ?? null).includes('"hasAttachment"');
 }
@@ -166,10 +176,10 @@ export const emailQuery: JmapMethodHandler = async (ctx, args) => {
 	let position = Number(args.position ?? 0);
 
 	const threadKey = sql<string>`coalesce(${messages.threadId}, ${messages.id})`;
-	// The answer follows from the stored messages alone, so it is kept for as long as the state stands still
+	// The answer follows from the stored messages and labels alone, so it is kept for as long as the state stands still
 	// (state-cache.ts). `hasAttachment` reads another table, whose rows arrive after the message's own change.
 	const cacheKey = cacheableQuery(args) ? JSON.stringify([args.filter ?? null, args.sort ?? null, collapse]) : null;
-	const cached = <T>(part: string, load: () => Promise<T>) => (cacheKey ? cachedForState(ctx, `email-query:v2\n${part}\n${cacheKey}`, load) : load());
+	const cached = <T>(part: string, load: () => Promise<T>) => (cacheKey ? cachedForState(ctx, `email-query:v3\n${part}\n${cacheKey}`, load) : load());
 	const countTotal = () =>
 		cached("total", async () => {
 			const [row] = await ctx.db.select({ n: collapse ? countDistinct(threadKey) : count() }).from(messages).where(where);
@@ -226,40 +236,6 @@ export const emailChanges: JmapMethodHandler = async (ctx, args) => emailChanges
 export const emailQueryChanges: JmapMethodHandler = async () => {
 	return { type: "cannotCalculateChanges" };
 };
-
-/** RFC 6901 unescape: ~1 -> /, then ~0 -> ~ (order matters for ~01 -> ~1 round-trip). */
-function unescapeJsonPointer(token: string): string {
-	return token.replace(/~1/g, "/").replace(/~0/g, "~");
-}
-
-/** Where a patched `mailboxIds` puts the message: exactly one JMAP mailbox is supported. */
-function targetFromMailboxIds(row: MessageRow, patch: Record<string, unknown>, accessible: Set<string>): { status?: string; folderId?: string | null } | { error: Record<string, unknown> } | null {
-	let ids: string[] | null = null;
-	if (patch.mailboxIds && typeof patch.mailboxIds === "object") {
-		ids = Object.entries(patch.mailboxIds as Record<string, boolean>).filter(([, on]) => on).map(([id]) => id);
-	} else {
-		const current = new Set(Object.keys(buildEmailObject(row, [], { fetchBodies: false, maxBodyValueBytes: 0 }).mailboxIds));
-		let touched = false;
-		for (const [key, value] of Object.entries(patch)) {
-			if (!key.startsWith("mailboxIds/")) continue;
-			touched = true;
-			const id = unescapeJsonPointer(key.slice("mailboxIds/".length));
-			if (value) current.add(id);
-			else current.delete(id);
-		}
-		if (touched) ids = Array.from(current);
-	}
-	if (!ids) return null;
-	if (ids.length !== 1) return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "A message belongs to exactly one mailbox" } };
-	const ref: MailboxRef | null = decodeMailboxRef(ids[0]);
-	if (!ref || !accessible.has(ref.mailboxId)) return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown mailbox" } };
-	if (ref.mailboxId !== row.mailboxId) return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Messages cannot move between accounts' mailboxes" } };
-	if (ref.kind === "account") return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Choose a folder or system mailbox" } };
-	// A folder move is not a send: a private draft keeps a non-sent status so privateDraftForStatus leaves it private.
-	if (ref.kind === "folder") return { status: row.direction === "outbound" && row.status !== "draft" && !row.privateDraft ? "sent" : "received", folderId: ref.folderId };
-	if (ref.role === "sent" && row.direction === "inbound") return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Received mail cannot be moved to Sent" } };
-	return { status: roleToStatus(ref.role), folderId: null };
-}
 
 /** Only $seen and $flagged are writable; $promotion and any other keyword in a patch are ignored. */
 export function keywordsFromPatch(patch: Record<string, unknown>): { read?: boolean; starred?: boolean } {
@@ -444,7 +420,7 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 	const manageable = new Set(mailboxRows.filter((row) => row.permission === "full_access").map((row) => row.id));
 	const created = responseMap<unknown>();
 	const notCreated = responseMap<unknown>();
-	const updated = responseMap<null>();
+	const updated = responseMap<{ mailboxIds: Record<string, boolean> } | null>();
 	const notUpdated = responseMap<unknown>();
 	const destroyed: string[] = [];
 	const notDestroyed = responseMap<unknown>();
@@ -461,12 +437,16 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 		}
 		ctx.createdIds[creationId] = result.id;
 		const [row] = await loadMessages(ctx, [result.id]);
-		created[creationId] = row ? buildEmailObject(row, [], { fetchBodies: false, maxBodyValueBytes: 0, promotionModes: await promotionModesOf(ctx, [row]) }) : { id: result.id };
+		created[creationId] = row ? buildEmailObject(row, [], { fetchBodies: false, maxBodyValueBytes: 0, promotionModes: await promotionModesOf(ctx, [row]), labelIds: (await labelIdsOf(ctx, [row])).get(row.id) }) : { id: result.id };
 	}
 
 	const updates = Object.entries((args.update ?? {}) as Record<string, Record<string, unknown>>);
 	const rows = await loadMessages(ctx, updates.map(([id]) => id));
 	const byId = new Map(rows.map((row) => [row.id, row]));
+	// Read once, before any change: patches are relative to what the client saw, and an update of one message changes
+	// the labels of the others in its conversation.
+	const refiled = new Set(updates.filter(([, patch]) => isArgumentObject(patch) && Object.keys(patch).some((key) => key === "mailboxIds" || key.startsWith("mailboxIds/"))).map(([id]) => id));
+	const labelIds = await labelIdsOf(ctx, rows.filter((row) => refiled.has(row.id)));
 	for (const [id, patch] of updates) {
 		if (!isArgumentObject(patch)) {
 			notUpdated[id] = { type: "invalidProperties" };
@@ -481,19 +461,20 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 			notUpdated[id] = { type: "forbidden" };
 			continue;
 		}
-		const move = targetFromMailboxIds(row, patch, accessible);
-		if (move && "error" in move) {
-			notUpdated[id] = move.error;
+		const change = resolveMailboxPatch(row, labelIds.get(id) ?? [], patch, accessible);
+		if (change && "error" in change) {
+			notUpdated[id] = change.error;
 			continue;
 		}
-		if (move && !manageable.has(row.mailboxId)) {
+		// Labels need no more than a flag does, as in the web app.
+		if (change?.role && !manageable.has(row.mailboxId)) {
 			notUpdated[id] = { type: "forbidden", description: "Moving mail needs full access to the mailbox" };
 			continue;
 		}
-		if (move && typeof move.folderId === "string") {
+		if (change?.add.length) {
 			// A folder id in a mailboxIds patch is client input: it must be a folder of the message's own mailbox.
-			const [folder] = await ctx.db.select({ id: folders.id }).from(folders).where(and(eq(folders.id, move.folderId), eq(folders.mailboxId, row.mailboxId))).limit(1);
-			if (!folder) {
+			const known = await ctx.db.select({ id: folders.id }).from(folders).where(eq(folders.mailboxId, row.mailboxId));
+			if (!change.add.every((labelId) => known.some((folder) => folder.id === labelId))) {
 				notUpdated[id] = { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown folder" };
 				continue;
 			}
@@ -502,14 +483,21 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 		const set: Partial<MessageRow> = {};
 		if (flags.read !== undefined) set.read = flags.read;
 		if (flags.starred !== undefined) set.starred = flags.starred;
-		if (move) {
-			if (move.status !== undefined) Object.assign(set, { status: move.status }, privateDraftForStatus(move.status));
-			if (move.folderId !== undefined) set.folderId = move.folderId;
+		if (change?.role) {
+			const status = roleToStatus(change.role);
+			Object.assign(set, { status, folderId: null }, privateDraftForStatus(status));
 		}
 		if (Object.keys(set).length) await ctx.db.update(messages).set(set).where(eq(messages.id, id));
 		// Moved into Drafts, the message is gone for the mailbox's other readers.
 		if (set.privateDraft && !row.privateDraft) await logMessageHidden(ctx.db, row);
-		updated[id] = null;
+		if (change && change.add.length + change.remove.length > 0) {
+			const conversation = await conversationForUser(ctx.db, ctx.auth.user, id);
+			if (conversation) {
+				for (const labelId of change.add) await setConversationLabel(ctx.db, conversation, labelId, true);
+				for (const labelId of change.remove) await setConversationLabel(ctx.db, conversation, labelId, false);
+			}
+		}
+		updated[id] = change?.actual ? { mailboxIds: change.actual } : null;
 	}
 
 	// JMAP destroy is permanent; Mailflare keeps a trash, so destroy moves there

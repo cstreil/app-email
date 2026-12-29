@@ -9,6 +9,11 @@ export function responseMap<T>(): Record<string, T> {
 	return Object.create(null);
 }
 
+/** RFC 6901 unescape: ~1 -> /, then ~0 -> ~ (order matters for ~01 -> ~1 round-trip). */
+export function unescapeJsonPointer(token: string): string {
+	return token.replace(/~1/g, "/").replace(/~0/g, "~");
+}
+
 export function validateSetArguments(args: Record<string, unknown>): void {
 	for (const key of ["create", "update"]) {
 		if (args[key] != null && !isArgumentObject(args[key])) throw invalidArguments(`${key} must be an object`);
