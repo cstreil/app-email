@@ -6,7 +6,7 @@ const m = await loadRoutes("jmap-promotion-keyword", `
 	export { KEYWORD_PROMOTION, KEYWORD_SEEN } from "./extensions/plugin-app-email/src/jmap/constants.ts";
 	export { keywordsFor, mailboxIdsFor } from "./extensions/plugin-app-email/src/jmap/email-objects.ts";
 	export { keywordCondition } from "./extensions/plugin-app-email/src/jmap/email-query.ts";
-	export { keywordsFromPatch } from "./extensions/plugin-app-email/src/jmap/emails.ts";
+	export { parseKeywordUpdate } from "./extensions/plugin-app-email/src/jmap/keywords.ts";
 	export { getDb } from "./src/db/index.ts";
 	export { messages } from "./src/db/schema/index.ts";
 `);
@@ -27,6 +27,12 @@ test("keywordsFor sets $promotion for promotions only; primary and unclassified 
 test("a mailbox whose mode is off, has no settings row, or is unknown to the caller gets exactly the keywords it had before", () => {
 	const promo = row({ category: "promotions", read: true });
 	for (const modes of [new Map([["a", "off"]]), new Map(), new Map([["other", "show"]]), undefined]) assert.deepEqual(m.keywordsFor(promo, modes), { $seen: true });
+});
+
+test("label keywords show on their own message except in trash and spam", () => {
+	assert.deepEqual(m.keywordsFor(row(), on, ["orders"]), { orders: true });
+	assert.deepEqual(m.keywordsFor(row({ status: "trash" }), on, ["orders"]), {});
+	assert.deepEqual(m.keywordsFor(row({ status: "spam" }), on, ["orders"]), {});
 });
 
 test("a promotion stays in the JMAP Inbox in every mode", () => {
@@ -60,9 +66,12 @@ test("keywordCondition ignores promotions of a mailbox that is off: hasKeyword m
 	assert.deepEqual(await ids(false), ["off-promo"]);
 });
 
-test("Email/set cannot write the keyword: patches naming $promotion change nothing", () => {
-	assert.deepEqual(m.keywordsFromPatch({ "keywords/$promotion": true }), {});
-	assert.deepEqual(m.keywordsFromPatch({ "keywords/$promotion": false, "keywords/$seen": true }), { read: true });
-	const whole = m.keywordsFromPatch({ keywords: { $promotion: true, $seen: true } });
-	assert.deepEqual(whole, { read: true, starred: false });
+test("keyword updates normalize case and reject characters the RFC forbids", () => {
+	assert.deepEqual(m.parseKeywordUpdate({ "keywords/$promotion": true }), { whole: false, changes: [{ keyword: "$promotion", on: true }] });
+	assert.deepEqual(m.parseKeywordUpdate({ "keywords/UPPER": true }), { whole: false, changes: [{ keyword: "upper", on: true }] });
+	for (const key of ["keywords/has space", "keywords/a]b", "keywords/a{b", "keywords/a%b", "keywords/a*b", 'keywords/a"b', "keywords/a\\\\b"]) {
+		const parsed = m.parseKeywordUpdate({ [key]: true });
+		assert.equal(parsed.error?.type, "invalidProperties", key);
+		assert.deepEqual(parsed.error?.properties, ["keywords"]);
+	}
 });

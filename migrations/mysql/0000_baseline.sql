@@ -569,9 +569,13 @@ ALTER TABLE `folders` ADD CONSTRAINT `folders_parent_id_folders_id_fk` FOREIGN K
 --> statement-breakpoint
 ALTER TABLE `folders` ADD `sort_order` bigint NOT NULL DEFAULT 0;
 --> statement-breakpoint
+ALTER TABLE `folders` ADD `sibling_key` varchar(512);
+--> statement-breakpoint
 DROP INDEX `folders_mailbox_name_idx` ON `folders`;
 --> statement-breakpoint
 CREATE INDEX `folders_parent_idx` ON `folders` (`parent_id`);
+--> statement-breakpoint
+CREATE UNIQUE INDEX `folders_mailbox_sibling_idx` ON `folders` (`mailbox_id`,`sibling_key`);
 --> statement-breakpoint
 CREATE TABLE `labels` (
 	`id` varchar(191) NOT NULL,

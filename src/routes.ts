@@ -7,6 +7,9 @@ import * as r3 from "./routes/drafts/[id]/attachments/[attachmentId]/route";
 import * as r4 from "./routes/drafts/[id]/attachments/multipart/route";
 import * as r5 from "./routes/drafts/[id]/attachments/multipart/[uploadId]/route";
 import * as r6 from "./routes/folders/route";
+import * as r6b from "./routes/folders/[id]/route";
+import * as rLabels from "./routes/labels/route";
+import * as rLabel from "./routes/labels/[id]/route";
 import * as r7 from "./routes/follow-ups/route";
 import * as r8 from "./routes/follow-ups/[id]/route";
 import * as r9 from "./routes/mailboxes/route";
@@ -24,7 +27,7 @@ import * as r21 from "./routes/messages/[messageId]/cancel-schedule/route";
 import * as r22 from "./routes/messages/[messageId]/category/route";
 import * as r23 from "./routes/messages/[messageId]/follow-up/route";
 import * as r24 from "./routes/messages/[messageId]/invite/route";
-import * as r25 from "./routes/messages/[messageId]/labels/route";
+import * as r25 from "./routes/messages/labels/route";
 import * as r26 from "./routes/messages/[messageId]/metadata/route";
 import * as r30 from "./routes/messages/[messageId]/original/route";
 import * as r31 from "./routes/messages/[messageId]/read/route";
@@ -58,6 +61,9 @@ export default {
 	"drafts/[id]/attachments/multipart": r4,
 	"drafts/[id]/attachments/multipart/[uploadId]": r5,
 	"folders": r6,
+	"folders/[id]": r6b,
+	"labels": rLabels,
+	"labels/[id]": rLabel,
 	"follow-ups": r7,
 	"follow-ups/[id]": r8,
 	"jmap": rJmap,
@@ -77,7 +83,7 @@ export default {
 	"messages/[messageId]/category": r22,
 	"messages/[messageId]/follow-up": r23,
 	"messages/[messageId]/invite": r24,
-	"messages/[messageId]/labels": r25,
+	"messages/labels": r25,
 	"messages/[messageId]/metadata": r26,
 	"messages/[messageId]/original": r30,
 	"messages/[messageId]/read": r31,

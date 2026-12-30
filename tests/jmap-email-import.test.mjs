@@ -13,7 +13,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "../../..");
  * The modules under test import through the `@/*` alias and are TypeScript, so
  * they are bundled with the esbuild already used by `scripts/build-server.mjs`
  * rather than loaded directly. Nothing here touches a Workers binding: the
- * import helpers are pure and the query layer only builds SQL.
+ * helpers are pure and the query layer only builds SQL.
  */
 const outDir = mkdtempSync(join(tmpdir(), "mailflare-jmap-test-"));
 after(() => rmSync(outDir, { recursive: true, force: true }));
@@ -21,7 +21,8 @@ after(() => rmSync(outDir, { recursive: true, force: true }));
 await build({
 	stdin: {
 		contents: `
-			export { idSetToList, importFlags, parseReceivedAt, resolveDraftsMailbox } from "./extensions/plugin-app-email/src/jmap/email-import-utils.ts";
+			export { idSetToList, parseReceivedAt, resolveDraftsMailbox, resolveImportMailbox } from "./extensions/plugin-app-email/src/jmap/email-import-utils.ts";
+			export { isValidKeyword, parseKeywordInput } from "./extensions/plugin-app-email/src/jmap/keywords.ts";
 			export { filterToSql } from "./extensions/plugin-app-email/src/jmap/email-query.ts";
 			export { encodeMailboxRef } from "./extensions/plugin-app-email/src/jmap/ids.ts";
 			import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
@@ -40,7 +41,7 @@ await build({
 	logLevel: "silent",
 });
 
-const { idSetToList, importFlags, parseReceivedAt, resolveDraftsMailbox, filterToSql, encodeMailboxRef, render } = await import(
+const { idSetToList, parseReceivedAt, resolveDraftsMailbox, resolveImportMailbox, isValidKeyword, parseKeywordInput, filterToSql, encodeMailboxRef, render } = await import(
 	pathToFileURL(join(outDir, "entry.mjs")).href
 );
 
@@ -60,13 +61,21 @@ test("JMAP Id[Boolean] sets are read as maps and as plain lists", () => {
 	assert.deepEqual(idSetToList([1, "a"]), ["a"]);
 });
 
-test("only the keywords Mailflare stores as columns are mapped", () => {
-	assert.deepEqual(importFlags({ $seen: true, $draft: true }), { read: true, starred: false });
-	assert.deepEqual(importFlags({ $flagged: true }), { read: false, starred: true });
-	assert.deepEqual(importFlags(["$draft", "$seen", "$flagged"]), { read: true, starred: true });
-	// $draft is implied by the Drafts-only rule and unknown keywords are ignored.
-	assert.deepEqual(importFlags({ $draft: true, $answered: true, "custom-tag": true }), { read: false, starred: false });
-	assert.deepEqual(importFlags(undefined), { read: false, starred: false });
+test("keywords follow the RFC: lowercase, printable ASCII, 1-255 chars and no forbidden characters", () => {
+	assert.equal(isValidKeyword("orders-2026"), true);
+	assert.equal(isValidKeyword("$seen"), true);
+	assert.equal(isValidKeyword("has space"), false);
+	assert.equal(isValidKeyword("a]b"), false);
+	assert.equal(isValidKeyword("a{b"), false);
+	assert.equal(isValidKeyword("a%b"), false);
+	assert.equal(isValidKeyword("a*b"), false);
+	assert.equal(isValidKeyword('a"b'), false);
+	assert.equal(isValidKeyword("a\\b"), false);
+	assert.equal(isValidKeyword(""), false);
+	assert.equal(isValidKeyword("x".repeat(255)), true);
+	assert.equal(isValidKeyword("x".repeat(256)), false);
+	assert.deepEqual(parseKeywordInput({ ORDERS: true, "$flagged": true }), { present: true, keywords: ["$flagged", "orders"] });
+	assert.equal(parseKeywordInput({ "bad keyword": true }).error?.type, "invalidProperties");
 });
 
 test("receivedAt accepts a UTCDate, epoch seconds and epoch milliseconds", () => {
@@ -79,15 +88,15 @@ test("receivedAt accepts a UTCDate, epoch seconds and epoch milliseconds", () =>
 	assert.equal(parseReceivedAt(Number.NaN), null);
 });
 
-test("an import targets exactly one writable Drafts mailbox", () => {
+test("Email/set create still targets exactly one writable Drafts mailbox", () => {
 	assert.deepEqual(resolveDraftsMailbox({ [DRAFTS]: true }, writable), { mailboxId: "mbx1" });
 	assert.deepEqual(resolveDraftsMailbox([DRAFTS], writable), { mailboxId: "mbx1" });
+	assert.equal(resolveDraftsMailbox({ [DRAFTS]: true, [INBOX]: true }, writable).error.type, "tooManyMailboxes");
 });
 
 test("anything but a Drafts mailbox is rejected as invalidProperties on mailboxIds", () => {
 	for (const [name, mailboxIds] of [
 		["no mailbox", {}],
-		["two mailboxes", { [DRAFTS]: true, [INBOX]: true }],
 		["the inbox", { [INBOX]: true }],
 		["a user folder", { [FOLDER]: true }],
 		["the account mailbox", { mbx1: true }],
@@ -96,6 +105,24 @@ test("anything but a Drafts mailbox is rejected as invalidProperties on mailboxI
 		["a malformed id", { "~~": true }],
 	]) {
 		const result = resolveDraftsMailbox(mailboxIds, writable);
+		assert.ok("error" in result, `${name} should be rejected`);
+		assert.equal(result.error.type, "invalidProperties", name);
+		assert.deepEqual(result.error.properties, ["mailboxIds"], name);
+	}
+});
+
+test("Email/import accepts any writable system mailbox or folder, exactly one", () => {
+	assert.deepEqual(resolveImportMailbox({ [INBOX]: true }, writable), { mailboxId: "mbx1", ref: { kind: "role", mailboxId: "mbx1", role: "inbox" } });
+	assert.deepEqual(resolveImportMailbox({ [FOLDER]: true }, writable), { mailboxId: "mbx1", ref: { kind: "folder", mailboxId: "mbx1", folderId: "fld1" } });
+	for (const [name, mailboxIds] of [
+		["no mailbox", {}],
+		["two mailboxes", { [INBOX]: true, [FOLDER]: true }],
+		["the account mailbox", { mbx1: true }],
+		["an unknown mailbox", { "mbx9~drafts": true }],
+		["a read-only mailbox", { "mbx2~inbox": true }],
+		["a malformed id", { "~~": true }],
+	]) {
+		const result = resolveImportMailbox(mailboxIds, writable);
 		assert.ok("error" in result, `${name} should be rejected`);
 		assert.equal(result.error.type, "invalidProperties", name);
 		assert.deepEqual(result.error.properties, ["mailboxIds"], name);

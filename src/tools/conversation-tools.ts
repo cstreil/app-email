@@ -1,19 +1,22 @@
 import type { ToolEntry } from "@mailflare/plugin-sdk";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
-import { labels, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { folders, labels, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { createInboxRule } from "@mailflare/plugin-sdk/host/lib/agent/change-tools";
 import { cancelScheduledSend, getScheduledTime } from "@mailflare/plugin-sdk/host/lib/email/scheduled";
-import { listConversationLabels, setConversationLabel } from "@mailflare/plugin-sdk/host/lib/labels/service";
+import { applyMessageActionForUser, MessageActionError } from "@mailflare/plugin-sdk/host/lib/messages/actions/service";
 import { getMailboxAccessLevel } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 import { addConversationNote, conversationForUser, CONVERSATION_NOTE_MAX_LENGTH, deleteConversationNote, listConversationNotes, updateConversationNote } from "@mailflare/plugin-sdk/host/lib/notes/service";
 import { ToolFailure } from "@mailflare/plugin-sdk/host/lib/tools/errors";
 import type { ToolRunContext } from "@mailflare/plugin-sdk/host/lib/tools/types";
 
-/** MCP-only tools on a conversation: scheduled sends, notes and labels. */
+/** MCP-only tools on a conversation and mailbox filing: scheduled sends, notes, labels and rules. */
 
 const message = z.object({ messageId: z.string() });
 const noteHtml = z.string().trim().min(1).max(CONVERSATION_NOTE_MAX_LENGTH);
+const id = z.string().min(1).max(160);
+const emailIds = z.array(id).min(1).max(20);
 
 /** The conversation of `messageId` when it is in the context's mailbox and the key's user may read it. */
 async function noteConversation(context: ToolRunContext, messageId: string) {
@@ -21,6 +24,40 @@ async function noteConversation(context: ToolRunContext, messageId: string) {
 	const conversation = await conversationForUser(db, context.user, messageId);
 	if (conversation?.mailboxId !== context.mailboxId) throw new ToolFailure("Email not found");
 	return { db, conversation };
+}
+
+async function moveOrLabel(context: ToolRunContext, input: { action: "folder" | "label"; messageIds: string[]; folderId?: string; add?: string[]; remove?: string[] }) {
+	const db = getDb(context.env);
+	const access = await getMailboxAccessLevel(db, context.user, context.mailboxId);
+	if (input.action === "folder") {
+		if (!access?.canManage) throw new ToolFailure("Permission denied");
+		const [folder] = await db.select({ id: folders.id }).from(folders).where(and(eq(folders.id, input.folderId ?? ""), eq(folders.mailboxId, context.mailboxId))).limit(1);
+		if (!folder) throw new ToolFailure("Folder not found");
+	} else if (!access?.canSendOnBehalf) {
+		throw new ToolFailure("Permission denied");
+	}
+	const labelIds = [...new Set([...(input.add ?? []), ...(input.remove ?? [])])];
+	if (input.action === "label") {
+		if ((input.add?.length ?? 0) === 0 && (input.remove?.length ?? 0) === 0) throw new ToolFailure("Choose a label to add or remove");
+		const found = labelIds.length > 0
+			? await db.select({ id: labels.id }).from(labels).where(and(eq(labels.mailboxId, context.mailboxId), inArray(labels.id, labelIds)))
+			: [];
+		if (found.length !== labelIds.length) throw new ToolFailure("Label not found");
+	}
+	try {
+		const result = await applyMessageActionForUser(context.env, context.user, {
+			action: input.action,
+			messageIds: input.messageIds,
+			...(input.folderId ? { folderId: input.folderId } : {}),
+			...(input.add ? { add: input.add } : {}),
+			...(input.remove ? { remove: input.remove } : {}),
+		});
+		if (result.skipped.length > 0 && result.applied.length === 0) throw new ToolFailure("Message not found or permission denied");
+		return result;
+	} catch (error) {
+		if (error instanceof MessageActionError) throw new ToolFailure(error.message);
+		throw error;
+	}
 }
 
 const hints = (readOnly: boolean, destructive = false) => ({ readOnly, destructive, openWorld: false });
@@ -108,29 +145,52 @@ export const conversationTools: ToolEntry[] = [
 	},
 	{
 		name: "list_labels",
-		description: "List the labels of a mailbox. A label is a coloured name on a conversation. Applying one does not move the mail.",
+		description: "List the labels of a mailbox, with the ids that label_emails and create_inbox_rule take. A label is a coloured name on messages and never moves mail.",
 		inputSchema: z.object({}),
-		assistant: false,
+		assistant: true,
 		mcp: { scope: "mcp:read", mailbox: true, ...hints(true) },
 		run: async (context: ToolRunContext) => {
 			const db = getDb(context.env);
 			const access = await getMailboxAccessLevel(db, context.user, context.mailboxId);
 			if (!access?.canRead) throw new ToolFailure("Permission denied");
-			return { labels: await db.select({ id: labels.id, name: labels.name, color: labels.color, keyword: labels.keyword }).from(labels).where(eq(labels.mailboxId, context.mailboxId)).orderBy(asc(labels.sortOrder), asc(labels.name)) };
+			return { labels: await db.select({ id: labels.id, name: labels.name, color: labels.color, keyword: labels.keyword, sortOrder: labels.sortOrder }).from(labels).where(eq(labels.mailboxId, context.mailboxId)).orderBy(asc(labels.sortOrder), asc(labels.name)) };
 		},
 	},
 	{
-		name: "set_conversation_label",
-		description: "Apply or remove a label on the conversation containing an email. The mail stays where it is. labelId comes from list_labels.",
-		inputSchema: message.extend({ labelId: z.string(), applied: z.boolean() }),
+		name: "move_to_folder",
+		description: "Move up to 20 emails into a folder of the mailbox. folderId comes from list_folders. Drafts cannot be moved.",
+		inputSchema: z.object({ emailIds, folderId: id.describe("An id from list_folders.") }),
+		assistant: false,
+		mcp: { scope: "mcp:organize", mailbox: true, ...hints(false) },
+		run: async (context: ToolRunContext, { emailIds: ids, folderId }: { emailIds: string[]; folderId: string }) => {
+			const result = await moveOrLabel(context, { action: "folder", messageIds: ids, folderId });
+			return { emailIds: result.applied.map((record) => record.id), skipped: result.skipped };
+		},
+	},
+	{
+		name: "label_emails",
+		description: "Add or remove labels on up to 20 emails. The mail stays where it is. Label ids come from list_labels.",
+		inputSchema: z.object({ emailIds, add: z.array(id).max(20).optional(), remove: z.array(id).max(20).optional() }),
 		assistant: false,
 		mcp: { scope: "mcp:organize", mailbox: true, idempotent: true, ...hints(false) },
-		run: async (context: ToolRunContext, { messageId, labelId, applied }: { messageId: string; labelId: string; applied: boolean }) => {
-			const { db, conversation } = await noteConversation(context, messageId);
-			const access = await getMailboxAccessLevel(db, context.user, context.mailboxId);
-			if (!access?.canSendOnBehalf) throw new ToolFailure("Permission denied");
-			if (!(await setConversationLabel(db, conversation, labelId, applied))) throw new ToolFailure("Label not found");
-			return { messageId, labels: await listConversationLabels(db, conversation) };
+		run: async (context: ToolRunContext, { emailIds: ids, add, remove }: { emailIds: string[]; add?: string[]; remove?: string[] }) => {
+			const result = await moveOrLabel(context, { action: "label", messageIds: ids, add, remove });
+			return { emailIds: result.applied.map((record) => record.id), applied: result.applied, skipped: result.skipped };
 		},
+	},
+	{
+		name: "create_inbox_rule",
+		description: "Create a rule that files future mail of this mailbox into a folder and/or adds labels, or moves it to spam or trash. It cannot forward or reject.",
+		inputSchema: z.object({
+			matchField: z.enum(["email", "title", "content"]).describe("email is the sender address, title the subject."),
+			matchOperator: z.enum(["contains", "exact"]).default("contains"),
+			matchValue: z.string().trim().min(1).max(500),
+			destination: z.string().min(1).max(200).optional().describe('"spam", "trash" or "folder:<id from list_folders>". Omit when only adding labels.'),
+			folderId: id.optional(),
+			labelIds: z.array(id).max(20).optional(),
+		}),
+		assistant: false,
+		mcp: { scope: "mcp:organize", mailbox: true, ...hints(false) },
+		run: async (context: ToolRunContext, input: Record<string, unknown>) => createInboxRule(context, input),
 	},
 ];

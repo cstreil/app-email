@@ -59,6 +59,16 @@ export async function storeRawDraftMime(ctx: JmapContext, messageId: string, raw
 	return key;
 }
 
+/** Keep the exact MIME an imported message arrived as, for any target mailbox. */
+export async function storeRawImportMime(ctx: JmapContext, messageId: string, raw: ArrayBuffer): Promise<string> {
+	const key = `imports/${messageId}.eml`;
+	await ctx.env.BUCKET.put(key, raw, {
+		httpMetadata: { contentType: "message/rfc822" },
+		customMetadata: { userId: ctx.auth.userId, messageId },
+	});
+	return key;
+}
+
 /**
  * Resolve a blob id to bytes the account may read: an attachment on one of
  * its messages, the raw MIME of one of its messages, or its own upload.

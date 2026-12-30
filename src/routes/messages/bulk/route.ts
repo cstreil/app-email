@@ -121,6 +121,7 @@ async function postHandler(request: Request) {
 		const access = accessByMailbox.get(message.mailboxId);
 		const canUpdate = payload.action === "read" || payload.action === "unread" ? access?.canRead : access?.canManage;
 		if (!canUpdate) continue;
+		if (payload.action === "spam" && message.direction !== "inbound") continue;
 		if (folderMailboxId && !canMoveToFolder(message, folderMailboxId)) continue;
 		allowedMessageIds.push(message.id);
 	}
@@ -145,7 +146,7 @@ async function postHandler(request: Request) {
 		return NextResponse.json({ ok: true });
 	}
 	if (payload.action === "inbox") {
-		const spamMessages = selectedMessages.filter((message) => message.status === "spam" && allowedIds.has(message.id));
+		const spamMessages = selectedMessages.filter((message) => message.direction === "inbound" && message.status === "spam" && allowedIds.has(message.id));
 		const spamMessageIds = new Set(spamMessages.map((message) => message.id));
 		const normalMessageIds = allowedMessageIds.filter((messageId) => !spamMessageIds.has(messageId));
 		for (const message of spamMessages) {
@@ -153,8 +154,13 @@ async function postHandler(request: Request) {
 			await applySpamFeedback(env, user, message.id, "ham", accessByMailbox.get(message.mailboxId));
 		}
 		if (normalMessageIds.length) {
-			for (let index = 0; index < normalMessageIds.length; index += MESSAGE_ID_CHUNK) {
-				await db.update(messages).set(values).where(inArray(messages.id, normalMessageIds.slice(index, index + MESSAGE_ID_CHUNK)));
+			// Restoring sent mail goes back to Sent, never to Inbox.
+			const directionById = new Map(selectedMessages.map((message) => [message.id, message.direction]));
+			for (const direction of ["inbound", "outbound"] as const) {
+				const ids = normalMessageIds.filter((messageId) => directionById.get(messageId) === direction);
+				for (let index = 0; index < ids.length; index += MESSAGE_ID_CHUNK) {
+					await db.update(messages).set({ ...values, status: direction === "outbound" ? "sent" : "received" }).where(inArray(messages.id, ids.slice(index, index + MESSAGE_ID_CHUNK)));
+				}
 			}
 		}
 		return NextResponse.json({ ok: true });

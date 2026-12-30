@@ -99,13 +99,12 @@ test("a status change into Drafts hides a visible message from readers, and into
 	assert.ok((await app.emailQuery(jmap(db, env, "delegate"), {})).ids.includes("sent-1"));
 });
 
-test("moving a message into Drafts over JMAP hides it from readers, moving a draft to Sent releases it", async (t) => {
+test("moving a message into Drafts is refused, and a draft only moves to Trash", async (t) => {
 	const { env, db, sqlite } = await setup(t);
-	const reader = await since(db, env, sqlite, "admin");
 	const moved = await app.emailSet(jmap(db, env, "delegate"), { update: { "sent-1": { mailboxIds: { "mb-team~drafts": true } } } });
-	assert.deepEqual(moved.updated, { "sent-1": null }, JSON.stringify(moved));
-	assert.equal(flag(sqlite, "sent-1"), 1);
-	assert.deepEqual((await app.emailChangesSince(jmap(db, env, "admin"), { sinceState: reader })).destroyed, ["sent-1"]);
+	assert.equal(moved.notUpdated["sent-1"].type, "invalidProperties");
+	assert.equal(flag(sqlite, "sent-1"), 0);
+	assert.equal(sqlite.prepare("SELECT status FROM messages WHERE id = 'sent-1'").get().status, "sent");
 	const released = await app.emailSet(jmap(db, env, "author"), { update: { "draft-1": { mailboxIds: { "mb-team~sent": true } } } });
 	// The author has send_on_behalf only, so the move is refused and the draft stays private.
 	assert.equal(released.notUpdated["draft-1"].type, "forbidden");

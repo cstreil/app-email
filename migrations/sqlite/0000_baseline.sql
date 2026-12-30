@@ -22,7 +22,7 @@ CREATE TABLE `folders` (
 	`user_id` text NOT NULL,
 	`mailbox_id` text NOT NULL,
 	`name` text NOT NULL,
-	`created_at` integer NOT NULL, `color` text DEFAULT '#2563eb' NOT NULL, `parent_id` text REFERENCES `folders`(`id`) ON DELETE cascade, `sort_order` integer DEFAULT 0 NOT NULL,
+	`created_at` integer NOT NULL, `color` text DEFAULT '#2563eb' NOT NULL, `parent_id` text REFERENCES `folders`(`id`) ON DELETE cascade, `sort_order` integer DEFAULT 0 NOT NULL, `sibling_key` text,
 	FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON UPDATE no action ON DELETE cascade,
 	FOREIGN KEY (`mailbox_id`) REFERENCES `mailboxes`(`id`) ON UPDATE no action ON DELETE cascade
 )
@@ -374,6 +374,8 @@ CREATE INDEX `messages_starred_idx` ON `messages` (`mailbox_id`,`starred`,`creat
 CREATE INDEX `messages_thread_idx` ON `messages` (`mailbox_id`,`thread_id`,`id`)
 --> statement-breakpoint
 CREATE INDEX `folders_parent_idx` ON `folders` (`parent_id`)
+--> statement-breakpoint
+CREATE UNIQUE INDEX `folders_mailbox_sibling_idx` ON `folders` (`mailbox_id`,`sibling_key`)
 --> statement-breakpoint
 CREATE UNIQUE INDEX `labels_mailbox_keyword_idx` ON `labels` (`mailbox_id`,`keyword`)
 --> statement-breakpoint

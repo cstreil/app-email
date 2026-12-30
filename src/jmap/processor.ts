@@ -1,6 +1,7 @@
-import { CAPABILITY_CORE, CAPABILITY_MAIL, CAPABILITY_SUBMISSION, LIMITS } from "./constants";
+import { CAPABILITY_CORE, CAPABILITY_LABELS, CAPABILITY_MAIL, CAPABILITY_SUBMISSION, LIMITS } from "./constants";
 import { JmapError } from "./errors";
 import { mailboxChanges, mailboxGet, mailboxQuery, mailboxSet } from "./mailboxes";
+import { labelChanges, labelGet, labelSet } from "./labels-methods";
 import { emailChanges, emailGet, emailImport, emailQuery, emailQueryChanges, emailSet, emailUnsupported, searchSnippetGet, threadChanges, threadGet } from "./emails";
 import { emailSubmissionChanges, emailSubmissionGet, emailSubmissionQuery, emailSubmissionSet, identityChanges, identityGet, identitySet } from "./identities";
 import { getEmailState } from "./state";
@@ -14,6 +15,9 @@ const METHODS: Record<string, JmapMethodHandler> = {
 	"Mailbox/changes": mailboxChanges,
 	"Mailbox/queryChanges": async () => ({ type: "cannotCalculateChanges" }),
 	"Mailbox/set": mailboxSet,
+	"Label/get": labelGet,
+	"Label/changes": labelChanges,
+	"Label/set": labelSet,
 	"Thread/get": threadGet,
 	"Thread/changes": threadChanges,
 	"Email/get": emailGet,
@@ -35,7 +39,7 @@ const METHODS: Record<string, JmapMethodHandler> = {
 	"EmailSubmission/set": emailSubmissionSet,
 };
 
-export const SUPPORTED_CAPABILITIES = new Set([CAPABILITY_CORE, CAPABILITY_MAIL, CAPABILITY_SUBMISSION]);
+export const SUPPORTED_CAPABILITIES = new Set([CAPABILITY_CORE, CAPABILITY_MAIL, CAPABILITY_SUBMISSION, CAPABILITY_LABELS]);
 
 /** Every IETF JMAP capability lives in this namespace, including optional extensions. */
 const JMAP_CAPABILITY_NAMESPACE = "urn:ietf:params:jmap:";
@@ -66,6 +70,7 @@ function describeCall(name: string, args: Record<string, unknown>, ms: number) {
 
 export async function processRequest(ctx: JmapContext, request: JmapRequest): Promise<JmapResponse> {
 	const responses: JmapInvocation[] = [];
+	ctx.using = request.using;
 	ctx.createdIds = Object.assign(responseMap<string>(), ctx.createdIds, request.createdIds ?? {});
 	const startedAt = Date.now();
 	const calls: ReturnType<typeof describeCall>[] = [];

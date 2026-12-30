@@ -42,7 +42,15 @@ export function isPermanentDeleteFolder(folder: unknown): folder is PermanentDel
 	return folder === "trash" || folder === "spam";
 }
 
-/** Moving into a folder only applies to mail already in that folder's mailbox, and never to drafts (they stay private to their author). */
-export function canMoveToFolder(message: { mailboxId: string | null; status?: string | null }, folderMailboxId: string): boolean {
-	return message.mailboxId === folderMailboxId && message.status !== "draft";
+/** Statuses that may be filed into a folder: nothing queued, scheduled, failed, draft or template. */
+export const FOLDER_MOVE_STATUSES = ["received", "sent", "archived", "spam", "trash"] as const;
+
+/**
+ * Moving into a folder applies only to mail already in that folder's mailbox.
+ * Unsent mail (drafts, templates, scheduled sends and private drafts) stays out.
+ */
+export function canMoveToFolder(message: { mailboxId: string | null; status?: string | null; privateDraft?: boolean | null }, folderMailboxId: string): boolean {
+	return message.mailboxId === folderMailboxId
+		&& !message.privateDraft
+		&& (FOLDER_MOVE_STATUSES as readonly string[]).includes(message.status ?? "");
 }

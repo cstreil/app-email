@@ -48,7 +48,7 @@ test("moving an email into a folder of another mailbox is refused", async (t) =>
 	const unknown = await app.emailSet(context(db, env), { update: { "m-own": { mailboxIds: { "mb-delegate~f~nope": true } } } });
 	assert.ok(unknown.notUpdated["m-own"], "unknown folder refused");
 	const own = await app.emailSet(context(db, env), { update: { "m-own": { mailboxIds: { "mb-delegate~f~f-own": true } } } });
-	assert.deepEqual(own.updated["m-own"], { mailboxIds: { "mb-delegate~f~f-own": true } }, "moving into a real folder files the mail there");
+	assert.deepEqual(own.updated["m-own"], null, "moving into a real folder files the mail there without extra changes");
 	assert.deepEqual({ ...sqlite.prepare("SELECT status, folder_id FROM messages WHERE id = 'm-own'").get() }, { status: "received", folder_id: "f-own" });
 	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM message_labels").get().n, 0);
 });
@@ -69,4 +69,18 @@ test("a full-access owner can still rename their own folder", async (t) => {
 	const result = await app.mailboxSet(context(db, env), { update: { "mb-delegate~f~f-own": { name: "Renamed" } } });
 	assert.ok("mb-delegate~f~f-own" in result.updated);
 	assert.equal(sqlite.prepare("SELECT name FROM folders WHERE id = 'f-own'").get().name, "Renamed");
+});
+
+test("a label id is not a mailbox target, and a real folder wins if both tables share an id", async (t) => {
+	const { env, db, sqlite } = await newDatabase(t, seed + `
+		INSERT INTO labels (id, user_id, mailbox_id, name, color, keyword, sort_order, created_at) VALUES ('lbl-only', 'delegate', 'mb-delegate', 'Only', '#2563eb', 'only', 0, 1), ('f-own', 'delegate', 'mb-delegate', 'Twin', '#2563eb', 'twin', 1, 1);
+	`);
+	const labelTarget = await app.emailSet(context(db, env), { update: { "m-own": { mailboxIds: { "mb-delegate~f~lbl-only": true } } } });
+	assert.equal(labelTarget.notUpdated["m-own"].type, "invalidProperties");
+	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM message_labels").get().n, 0);
+
+	const real = await app.emailSet(context(db, env), { update: { "m-own": { mailboxIds: { "mb-delegate~f~f-own": true } } } });
+	assert.deepEqual(real.updated["m-own"], null);
+	assert.equal(sqlite.prepare("SELECT folder_id FROM messages WHERE id = 'm-own'").get().folder_id, "f-own");
+	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM message_labels").get().n, 0);
 });

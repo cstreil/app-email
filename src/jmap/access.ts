@@ -1,8 +1,7 @@
-import { and, eq, inArray } from "drizzle-orm";
-import { folders, labels, mailboxes } from "@mailflare/plugin-sdk/host/db/schema";
+import { and, asc, eq, inArray } from "drizzle-orm";
+import { folders, mailboxes } from "@mailflare/plugin-sdk/host/db/schema";
 import { listAccessibleMailboxes } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 import { getMailboxDomainAddresses } from "@mailflare/plugin-sdk/host/lib/mailboxes/domain-addresses";
-import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 import type { AccessibleMailbox, JmapContext } from "./types";
 
 /** Every Mailflare mailbox the key's user can read, in a JMAP-shaped record. */
@@ -38,42 +37,47 @@ export async function listAccessibleMailboxIdSet(ctx: JmapContext): Promise<Set<
 	return new Set((await listJmapMailboxes(ctx)).map((row) => row.id));
 }
 
-/** User folders for a set of mailboxes, keyed by mailbox id. */
-export async function listFoldersByMailbox(ctx: JmapContext, mailboxIds: string[]): Promise<Map<string, Array<{ id: string; name: string }>>> {
-	const result = new Map<string, Array<{ id: string; name: string }>>();
+export type JmapFolder = { id: string; mailboxId: string; name: string; color: string; parentId: string | null; sortOrder: number };
+
+/** Real folders of a set of Mailflare mailboxes, keyed by mailbox id. Labels are not mailboxes. */
+export async function listFoldersByMailbox(ctx: JmapContext, mailboxIds: string[]): Promise<Map<string, JmapFolder[]>> {
+	const result = new Map<string, JmapFolder[]>();
 	if (mailboxIds.length === 0) return result;
 	const rows = await ctx.db
-		.select({ id: folders.id, mailboxId: folders.mailboxId, name: folders.name })
+		.select({
+			id: folders.id,
+			mailboxId: folders.mailboxId,
+			name: folders.name,
+			color: folders.color,
+			parentId: folders.parentId,
+			sortOrder: folders.sortOrder,
+		})
 		.from(folders)
-		.where(inArray(folders.mailboxId, mailboxIds));
-	const seen = new Set<string>();
+		.where(inArray(folders.mailboxId, mailboxIds))
+		.orderBy(asc(folders.sortOrder), asc(folders.name));
 	for (const row of rows) {
 		const list = result.get(row.mailboxId) ?? [];
-		if (!seen.has(row.id)) {
-			seen.add(row.id);
-			list.push({ id: row.id, name: row.name });
-		}
-		result.set(row.mailboxId, list);
-	}
-	// Until JMAP labels become keywords, a label is still listed as a folder-shaped mailbox.
-	let labelRows: Array<{ id: string; mailboxId: string; name: string }> = [];
-	try {
-		labelRows = await ctx.db
-			.select({ id: labels.id, mailboxId: labels.mailboxId, name: labels.name })
-			.from(labels)
-			.where(inArray(labels.mailboxId, mailboxIds));
-	} catch (error) {
-		if (!isMissingTableError(error)) throw error;
-	}
-	for (const row of labelRows) {
-		const list = result.get(row.mailboxId) ?? [];
-		if (!seen.has(row.id)) {
-			seen.add(row.id);
-			list.push({ id: row.id, name: row.name });
-		}
+		list.push(row);
 		result.set(row.mailboxId, list);
 	}
 	return result;
+}
+
+/** One real folder of one mailbox, or null. Used before treating a mailboxIds entry as a folder. */
+export async function findFolder(ctx: JmapContext, mailboxId: string, folderId: string): Promise<JmapFolder | null> {
+	const [row] = await ctx.db
+		.select({
+			id: folders.id,
+			mailboxId: folders.mailboxId,
+			name: folders.name,
+			color: folders.color,
+			parentId: folders.parentId,
+			sortOrder: folders.sortOrder,
+		})
+		.from(folders)
+		.where(and(eq(folders.id, folderId), eq(folders.mailboxId, mailboxId)))
+		.limit(1);
+	return row ?? null;
 }
 
 /** Addresses each mailbox may send from, for Identity objects. */

@@ -1,97 +1,102 @@
 import type { messages } from "@mailflare/plugin-sdk/host/db/schema";
 import { mailboxIdsFor } from "./email-objects";
-import { decodeMailboxRef, encodeMailboxRef, roleShowsLabels, statusToRole } from "./ids";
 import { unescapeJsonPointer } from "./request-utils";
-import type { JmapSetError, SystemRole } from "./types";
+import type { JmapSetError, MailboxRef } from "./types";
 
 type MessageRow = typeof messages.$inferSelect;
 
-export type MailboxChange = {
-	/** The system mailbox to move the message to; undefined when it stays where it is. */
-	role?: SystemRole;
-	/** Labels to put on, and take off, the whole conversation. */
-	add: string[];
-	remove: string[];
-	/** The message's `mailboxIds` afterwards, when they are not the ones the client asked for. */
-	actual?: Record<string, boolean>;
+function invalidMailboxIds(description: string): { error: JmapSetError } {
+	return { error: { type: "invalidProperties", properties: ["mailboxIds"], description } };
+}
+
+function idSet(value: unknown): string[] | null {
+	if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string");
+	if (value && typeof value === "object") return Object.entries(value as Record<string, unknown>).filter(([, on]) => !!on).map(([id]) => id);
+	return null;
+}
+
+export type MailboxPatchRequest = {
+	/** The mailbox id the client wants the message in. */
+	targetId: string;
+	/** True when the client only added a mailbox and the server had to drop the old one to keep one. */
+	impliedActual: boolean;
 };
 
-/** The ids a patch asks for: the whole set, or the current one with single entries changed. Null when it does not touch them. */
-function requestedIds(patch: Record<string, unknown>, current: string[]): { ids: string[]; whole: boolean } | null {
-	if (patch.mailboxIds && typeof patch.mailboxIds === "object") {
-		return { ids: Object.entries(patch.mailboxIds).filter(([, on]) => on).map(([id]) => id), whole: true };
+/**
+ * What a patch or whole set of `mailboxIds` asks for. A message is always in
+ * exactly one mailbox:
+ *  - a whole set with two ids is `tooManyMailboxes`;
+ *  - a patch that adds one id next to the current id moves the message there, so a
+ *    client that adds the new mailbox and removes the old one in a later request
+ *    ends in the new one;
+ *  - a patch that removes the only id is refused instead of leaving no mailbox.
+ */
+export function parseMailboxPatch(row: MessageRow, patch: Record<string, unknown>): MailboxPatchRequest | { error: JmapSetError } | null {
+	const current = Object.keys(mailboxIdsFor(row))[0] ?? null;
+	const hasWhole = Object.hasOwn(patch, "mailboxIds");
+	const entryKeys = Object.keys(patch).filter((key) => key.startsWith("mailboxIds/"));
+	if (hasWhole && entryKeys.length > 0) return { error: { type: "invalidPatch", description: "Do not set mailboxIds and a mailboxIds entry in one update" } };
+	if (hasWhole) {
+		const listed = idSet(patch.mailboxIds);
+		if (listed === null) return invalidMailboxIds("mailboxIds must be an object of mailbox id to true");
+		const unique = [...new Set(listed)];
+		if (unique.length === 0) return invalidMailboxIds("A message belongs to at least one mailbox");
+		if (unique.length > 1) return { error: { type: "tooManyMailboxes", description: "A message can only be in one mailbox" } };
+		if (unique[0] === current) return null;
+		return { targetId: unique[0], impliedActual: false };
 	}
-	const ids = new Set(current);
-	let touched = false;
-	for (const [key, value] of Object.entries(patch)) {
-		if (!key.startsWith("mailboxIds/")) continue;
-		touched = true;
+	if (entryKeys.length === 0) return null;
+	const result = new Set<string>(current ? [current] : []);
+	for (const key of entryKeys) {
 		const id = unescapeJsonPointer(key.slice("mailboxIds/".length));
-		if (value) ids.add(id);
-		else ids.delete(id);
+		if (patch[key]) result.add(id);
+		else result.delete(id);
 	}
-	return touched ? { ids: [...ids], whole: false } : null;
+	if (result.size === 0) return invalidMailboxIds("A message belongs to at least one mailbox; add the new mailbox in the same patch or an earlier request");
+	const ids = [...result];
+	if (ids.length === 1) {
+		if (ids[0] === current) return null;
+		return { targetId: ids[0], impliedActual: false };
+	}
+	const added = ids.filter((id) => id !== current);
+	if (added.length === 1) return { targetId: added[0], impliedActual: true };
+	return { error: { type: "tooManyMailboxes", description: "A message can only be in one mailbox" } };
 }
 
 /**
- * What a patch of `mailboxIds` does to a message that carries `labels`.
- *
- * A message is in one system mailbox and carries any number of labels, and a label belongs to the
- * conversation. Some requests are read as a person means them rather than to the letter, and the
- * answer then carries the ids the message really has (RFC 8620 §5.3):
- *  - only labels: the mail was moved to a label, so it leaves the inbox for the archive, as in Gmail.
- *    It leaves Trash and Spam too, where it would be deleted although the person just filed it;
- *  - a patch that adds a system mailbox and does not remove the current one: a move to the new one. A
- *    client that has not yet heard that its move to a label archived the mail undoes it this way;
- *  - a whole set that names another system mailbox and no label: a move by a client that knows one
- *    mailbox per message. The labels stay, or archiving one mail would strip its conversation;
- *  - a move to Trash or Spam: the labels stay with the conversation, though the mail does not show them there.
+ * The row change for moving a message to another mailbox, following the folder
+ * and label plan: a folder takes received or sent mail with its direction;
+ * drafts and never-sent mail only move to Trash and are never turned into sent
+ * mail; received mail never moves to Sent and sent mail never moves to Inbox.
  */
-export function resolveMailboxPatch(row: MessageRow, labels: string[], patch: Record<string, unknown>, accessible: Set<string>): MailboxChange | { error: JmapSetError } | null {
+export function planMailboxMove(row: MessageRow, target: MailboxRef): { set: Partial<MessageRow> } | { error: JmapSetError } {
 	const invalid = (description: string) => ({ error: { type: "invalidProperties", properties: ["mailboxIds"], description } });
-	const current = Object.keys(mailboxIdsFor(row, labels));
-	const requested = requestedIds(patch, current);
-	if (!requested) return null;
-
-	// Mail filed under `folder_id` (before labels, or by a snooze or undo) is in no system mailbox until it moves.
-	const from = row.folderId ? null : statusToRole(row.status);
-	const wanted = new Set<string>();
-	let roles: SystemRole[] = [];
-	for (const id of requested.ids) {
-		const ref = decodeMailboxRef(id);
-		if (!ref || !accessible.has(ref.mailboxId)) return invalid("Unknown mailbox");
-		if (ref.mailboxId !== row.mailboxId) return invalid("Messages cannot move between accounts' mailboxes");
-		if (ref.kind === "account") return invalid("Choose a folder or system mailbox");
-		if (ref.kind === "role") roles.push(ref.role);
-		else wanted.add(ref.folderId);
+	const status = row.status;
+	const neverSent = row.privateDraft || status === "draft" || status === "template" || status === "queued" || status === "failed";
+	if (neverSent) {
+		if (target.kind === "role" && target.role === "trash") return { set: { status: "trash", folderId: null } };
+		return invalid(status === "queued" || status === "failed" ? "Scheduled mail cannot be moved" : "Drafts can only be moved to Trash");
 	}
-	if (roles.length > 1 && !requested.whole) roles = roles.filter((role) => role !== from);
-	if (roles.length > 1) return invalid("A message belongs to one system mailbox");
-	if (requested.ids.length === 0) return invalid("A message belongs to at least one mailbox");
-
-	const asked = Object.fromEntries(requested.ids.map((id) => [id, true]));
-	if (sameIds(Object.keys(asked), current)) return { add: [], remove: [] };
-
-	const target = roles[0] ?? (from && from !== "inbox" && roleShowsLabels(from) ? from : filedRole(row));
-	const moved = target !== from;
-	if (moved && target === "sent" && row.direction === "inbound") return invalid("Received mail cannot be moved to Sent");
-
-	const shown = from && !roleShowsLabels(from) ? [] : labels;
-	const keepLabels = !roleShowsLabels(target) || (requested.whole && moved && wanted.size === 0);
-	const add = keepLabels ? [] : [...wanted].filter((id) => !shown.includes(id));
-	const remove = keepLabels ? [] : shown.filter((id) => !wanted.has(id));
-	const after = roleShowsLabels(target) ? [...new Set([...labels.filter((id) => !remove.includes(id)), ...add])] : [];
-	const actual: Record<string, boolean> = { [encodeMailboxRef({ kind: "role", mailboxId: row.mailboxId!, role: target })]: true };
-	for (const folderId of after) actual[encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId!, folderId })] = true;
-	return { ...(moved ? { role: target } : {}), add, remove, ...(sameIds(Object.keys(asked), Object.keys(actual)) ? {} : { actual }) };
-}
-
-/** Where mail goes that leaves the inbox, Trash, Spam or an old folder for a label. A private draft was never sent, so it returns to Drafts. */
-function filedRole(row: MessageRow): SystemRole {
-	if (row.status === "draft" || row.privateDraft) return "drafts";
-	return row.direction === "outbound" ? "sent" : "archive";
-}
-
-function sameIds(a: string[], b: string[]): boolean {
-	return a.length === b.length && a.every((id) => b.includes(id));
+	if (!["received", "sent", "archived", "spam", "trash"].includes(status)) return invalid("This message cannot be moved");
+	if (target.kind === "folder") {
+		return { set: { status: row.direction === "outbound" ? "sent" : "received", folderId: target.folderId } };
+	}
+	if (target.kind !== "role") return invalid("Choose a folder or system mailbox");
+	switch (target.role) {
+		case "trash":
+			return { set: { status: "trash", folderId: null } };
+		case "inbox":
+			if (row.direction === "outbound") return invalid("Sent mail cannot be moved to Inbox");
+			return { set: { status: "received", folderId: null } };
+		case "archive":
+			return { set: { status: "archived", folderId: null } };
+		case "junk":
+			if (row.direction === "outbound") return invalid("Sent mail cannot be moved to Spam");
+			return { set: { status: "spam", folderId: null } };
+		case "sent":
+			if (row.direction === "inbound") return invalid("Received mail cannot be moved to Sent");
+			return { set: { status: "sent", folderId: null } };
+		case "drafts":
+			return invalid("Mail can only be created in Drafts");
+	}
 }

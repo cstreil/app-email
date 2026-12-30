@@ -26,10 +26,12 @@ test("a malformed percent escape is reported instead of thrown", () => {
 	assert.equal(tryDecodeURIComponent("caf%C3%A9.pdf"), "café.pdf");
 });
 
-test("the eventsource ping is clamped to a finite value of at least 10 seconds", () => {
+test("the eventsource ping is clamped to a finite value of at least 10 seconds, and 0 disables pings", () => {
 	assert.equal(parsePingSeconds(null), 30);
 	assert.equal(parsePingSeconds("abc"), 30);
 	assert.equal(parsePingSeconds("Infinity"), 30);
+	assert.equal(parsePingSeconds("-1"), 30);
+	assert.equal(parsePingSeconds("0"), 0);
 	assert.equal(parsePingSeconds("3"), 10);
 	assert.equal(parsePingSeconds("45"), 45);
 });

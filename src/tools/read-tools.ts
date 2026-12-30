@@ -2,7 +2,9 @@ import { and, asc, eq, inArray, or } from "drizzle-orm";
 import { z } from "zod";
 import { docxXmlToText } from "@mailflare/plugin-sdk/host/components/agent/chat-files-utils";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
-import { folders, followUps, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { followUps, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { listFolders } from "@mailflare/plugin-sdk/host/lib/folders/service";
+import { folderPathText, orderFolders } from "@mailflare/plugin-sdk/host/lib/folders/tree";
 import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 import { getAttachmentForUser } from "@mailflare/plugin-sdk/host/lib/email/attachments";
 import { hasReply } from "@mailflare/plugin-sdk/host/lib/follow-ups/service";
@@ -42,11 +44,21 @@ export function readTools(context: AgentToolContext) {
 			},
 		},
 		list_folders: {
-			description: "List the custom folders of the selected mailbox, with the ids that move_to_folder and create_inbox_rule take.",
+			description: "List the folders of the selected mailbox with their full paths, and the ids that move_to_folder and create_inbox_rule take.",
 			inputSchema: z.object({}),
 			execute: async () => {
 				await requireAccess(context);
-				return { folders: await getDb(context.env).select({ id: folders.id, name: folders.name }).from(folders).where(eq(folders.mailboxId, context.mailboxId)).orderBy(asc(folders.name)).limit(200) };
+				const rows = await listFolders(getDb(context.env), context.mailboxId);
+				return {
+					folders: orderFolders(rows).slice(0, 500).map((folder) => ({
+						id: folder.id,
+						name: folder.name,
+						path: folderPathText(rows, folder.id),
+						parentId: folder.parentId,
+						sortOrder: folder.sortOrder,
+						color: folder.color,
+					})),
+				};
 			},
 		},
 		list_follow_ups: {

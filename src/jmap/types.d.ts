@@ -32,6 +32,8 @@ export type JmapContext = {
 	origin: string;
 	/** Client-assigned creation ids resolved so far in this request. */
 	createdIds: Record<string, JmapId>;
+	/** Capability URIs the current request listed in `using`. */
+	using?: string[];
 	/**
 	 * Lookups shared by the read-only calls of one request. `null` while a
 	 * write runs, since it reads the state before and after its change.
@@ -104,4 +106,4 @@ export type FilterCondition = {
 export type FilterOperator = { operator: "AND" | "OR" | "NOT"; conditions: Filter[] };
 export type Filter = FilterOperator | FilterCondition;
 
-export type Comparator = { property: string; isAscending?: boolean; collation?: string };
+export type Comparator = { property: string; isAscending?: boolean; collation?: string; keyword?: string };

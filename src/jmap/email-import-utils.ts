@@ -1,6 +1,5 @@
-import { KEYWORD_FLAGGED, KEYWORD_SEEN } from "./constants";
 import { decodeMailboxRef } from "./ids";
-import type { JmapSetError } from "./types";
+import type { JmapSetError, MailboxRef } from "./types";
 
 /**
  * A JMAP Id[Boolean] set, as `mailboxIds` and `keywords` are defined. Clients
@@ -11,12 +10,6 @@ export function idSetToList(value: unknown): string[] {
 	if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string");
 	if (!value || typeof value !== "object") return [];
 	return Object.entries(value as Record<string, unknown>).filter(([, on]) => !!on).map(([id]) => id);
-}
-
-/** The keywords Mailflare stores as columns. `$draft` is implied by the Drafts-only rule, and unknown keywords are ignored. */
-export function importFlags(keywords: unknown): { read: boolean; starred: boolean } {
-	const set = new Set(idSetToList(keywords));
-	return { read: set.has(KEYWORD_SEEN), starred: set.has(KEYWORD_FLAGGED) };
 }
 
 /**
@@ -35,17 +28,31 @@ export function parseReceivedAt(value: unknown): Date | null {
 }
 
 /**
- * Where a new message may be created: exactly one JMAP Mailbox, and it must be
- * a Drafts role mailbox the key can write to. Importing into arbitrary mailboxes
- * would have to answer for threading, spam scoring and inbound state, so v1
- * takes the same target `Email/set` create does.
+ * Where Email/set may create a draft: exactly one Drafts mailbox the key can
+ * write to. More than one mailbox is `tooManyMailboxes`.
  */
 export function resolveDraftsMailbox(mailboxIds: unknown, writable: Set<string>): { mailboxId: string } | { error: JmapSetError } {
 	const ids = idSetToList(mailboxIds);
-	const invalid = (description: string) => ({ error: { type: "invalidProperties", properties: ["mailboxIds"], description } });
+	const invalid = (description: string): { error: JmapSetError } => ({ error: { type: "invalidProperties", properties: ["mailboxIds"], description } });
+	if (ids.length > 1) return { error: { type: "tooManyMailboxes", description: "A message can only be in one mailbox" } };
 	if (ids.length !== 1) return invalid("A message belongs to exactly one mailbox");
 	const ref = decodeMailboxRef(ids[0]);
 	if (!ref || !writable.has(ref.mailboxId)) return invalid("Unknown mailbox");
 	if (ref.kind !== "role" || ref.role !== "drafts") return invalid("New messages can only be created in a Drafts mailbox");
 	return { mailboxId: ref.mailboxId };
+}
+
+/**
+ * Where Email/import puts a message: any writable mailbox (a system mailbox or a
+ * real folder) of the account. Folders are checked against the folder table by
+ * the caller; labels are keywords, never mailboxes.
+ */
+export function resolveImportMailbox(mailboxIds: unknown, writable: Set<string>): { mailboxId: string; ref: MailboxRef } | { error: JmapSetError } {
+	const ids = idSetToList(mailboxIds);
+	const invalid = (description: string): { error: JmapSetError } => ({ error: { type: "invalidProperties", properties: ["mailboxIds"], description } });
+	if (ids.length !== 1) return invalid("A message belongs to exactly one mailbox");
+	const ref = decodeMailboxRef(ids[0]);
+	if (!ref || !writable.has(ref.mailboxId)) return invalid("Unknown mailbox");
+	if (ref.kind === "account") return invalid("Choose a folder or system mailbox");
+	return { mailboxId: ref.mailboxId, ref };
 }

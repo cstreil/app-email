@@ -11,7 +11,7 @@ import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { categoryScopeCondition } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
 import { hasLabelId, inLabelView } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
 import { inFolder, inSystemFolder } from "@mailflare/plugin-sdk/host/lib/messages/place";
-import { buildSearchConditions } from "@mailflare/plugin-sdk/host/lib/search/conditions";
+import { buildSearchConditionsForScope } from "@mailflare/plugin-sdk/host/lib/search/conditions";
 import { getRequestTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { getMailboxAccessLevel, listAccessibleMailboxIds } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 import { scopeUnifiedMailboxes } from "@mailflare/plugin-sdk/host/lib/plugins/host";
@@ -87,6 +87,7 @@ async function getHandler(request: Request) {
 		conditions.push(gt(messages.snoozedUntil, new Date()));
 	} else if (folder === "sent") {
 		conditions.push(inSystemFolder("sent"));
+		conditions.push(eq(messages.status, "sent"), eq(messages.direction, "outbound"));
 	} else if (folder === "scheduled") {
 		conditions.push(scheduledMessageCondition(db));
 	} else {
@@ -106,7 +107,10 @@ async function getHandler(request: Request) {
 	if (listFilter === "read" || read === "read") conditions.push(eq(messages.read, true));
 	if (listFilter === "starred") conditions.push(eq(messages.starred, true));
 	if (query || title) {
-		conditions.push(...buildSearchConditions(title ? `${query ?? ""} subject:"${title}"` : query ?? "", getRequestTimeZone(request, user.timeZone)));
+		conditions.push(...await buildSearchConditionsForScope(db, title ? `${query ?? ""} subject:"${title}"` : query ?? "", {
+			timeZone: getRequestTimeZone(request, user.timeZone),
+			mailboxIds: scope,
+		}));
 	}
 
 	const { rows, hasNewer, hasOlder, total, position } = await loadNavigationRows(db, conditions, around, grouped, windowSize);

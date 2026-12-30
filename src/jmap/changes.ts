@@ -83,6 +83,7 @@ async function loadChangeScope(ctx: JmapContext): Promise<ChangeScope> {
 }
 
 type ChangeRow = { seq: number; mailboxId: string; objectType: string; objectId: string; threadId: string | null; change: string };
+type ChangeObjectType = "email" | "mailbox" | "label";
 
 /**
  * Log rows after `sinceState`, or null when the state cannot be continued
@@ -91,7 +92,7 @@ type ChangeRow = { seq: number; mailboxId: string; objectType: string; objectId:
 async function rowsSince(
 	ctx: JmapContext,
 	sinceState: unknown,
-	objectType: "email" | "mailbox" | null,
+	objectType: ChangeObjectType | ChangeObjectType[] | null,
 	limit: number,
 ): Promise<{ scope: ChangeScope; rows: ChangeRow[]; hasMore: boolean; lastSeq: number } | null> {
 	const since = parseState(sinceState);
@@ -101,7 +102,8 @@ async function rowsSince(
 	const ids = scope.mailboxes.map((m) => m.id);
 	if (ids.length === 0) return { scope, rows: [], hasMore: false, lastSeq: scope.seq };
 	const conditions = [inArray(jmapChanges.mailboxId, ids), gt(jmapChanges.seq, since.seq)];
-	if (objectType) conditions.push(eq(jmapChanges.objectType, objectType));
+	const types = objectType === null ? [] : Array.isArray(objectType) ? objectType : [objectType];
+	if (types.length) conditions.push(sql`${jmapChanges.objectType} IN (${sql.join(types.map((type) => sql`${type}`), sql`, `)})`);
 	const rows = await ctx.db
 		.select({
 			seq: jmapChanges.seq,
@@ -210,20 +212,28 @@ export async function threadChangesSince(ctx: JmapContext, args: Record<string, 
 	return { accountId: ctx.accountId, oldState: args.sinceState, newState, hasMoreChanges: result.hasMore, created, updated, destroyed };
 }
 
+const COUNT_PROPERTIES = ["totalEmails", "unreadEmails", "totalThreads", "unreadThreads"];
+
 /**
  * Mailbox changes. Any message change alters counts, so every JMAP mailbox of
- * a touched address is reported updated; folder rows add creations and
- * deletions.
+ * a touched address is reported updated; folder rows add creations, renames,
+ * moves, sort changes and deletions.
  */
 export async function mailboxChangesSince(ctx: JmapContext, args: Record<string, unknown>) {
 	const limit = maxChangesOf(args) * 20;
-	const result = await rowsSince(ctx, args.sinceState, null, limit);
+	const result = await rowsSince(ctx, args.sinceState, ["email", "mailbox"], limit);
 	if (!result) return cannot();
 	const touched = new Set<string>();
 	const folderChanges: Array<{ id: string; change: string }> = [];
+	const directUpdates = new Set<string>();
 	for (const row of result.rows) {
-		touched.add(row.mailboxId);
-		if (row.objectType === "mailbox" && row.objectId !== row.mailboxId) {
+		if (row.objectType === "email") {
+			touched.add(row.mailboxId);
+			continue;
+		}
+		if (row.objectId === row.mailboxId) {
+			directUpdates.add(encodeMailboxRef({ kind: "account", mailboxId: row.mailboxId }));
+		} else {
 			folderChanges.push({ id: encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId: row.objectId }), change: row.change });
 		}
 	}
@@ -243,8 +253,25 @@ export async function mailboxChangesSince(ctx: JmapContext, args: Record<string,
 			}
 		}
 	}
+	for (const id of directUpdates) {
+		if (!reported.has(id)) {
+			updated.push(id);
+			reported.add(id);
+		}
+	}
+	const onlyCounts = result.rows.length > 0 && result.rows.every((row) => row.objectType === "email");
 	const newState = result.hasMore ? formatState(result.lastSeq, result.scope.fingerprint) : result.scope.state;
-	return { accountId: ctx.accountId, oldState: args.sinceState, newState, hasMoreChanges: result.hasMore, updatedProperties: null, created, updated, destroyed };
+	return { accountId: ctx.accountId, oldState: args.sinceState, newState, hasMoreChanges: result.hasMore, updatedProperties: onlyCounts ? COUNT_PROPERTIES : null, created, updated, destroyed };
+}
+
+/** Label changes: each label keeps its own id in the change log. */
+export async function labelChangesSince(ctx: JmapContext, args: Record<string, unknown>) {
+	const limit = maxChangesOf(args);
+	const result = await rowsSince(ctx, args.sinceState, "label", limit);
+	if (!result) return cannot();
+	const { created, updated, destroyed } = coalesceChanges(result.rows.map((row) => ({ id: row.objectId, change: row.change })));
+	const newState = result.hasMore ? formatState(result.lastSeq, result.scope.fingerprint) : result.scope.state;
+	return { accountId: ctx.accountId, oldState: args.sinceState, newState, hasMoreChanges: result.hasMore, created, updated, destroyed };
 }
 
 /** Change-log retention. Clients older than this resync from scratch. */

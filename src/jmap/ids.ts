@@ -85,6 +85,7 @@ export function statusToRole(status: string): SystemRole | null {
 		case "failed":
 			return "sent";
 		case "draft":
+		case "template":
 			return "drafts";
 		case "archived":
 			return "archive";

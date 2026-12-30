@@ -12,7 +12,7 @@ import { getFirstEmailAddressEntry, normalizeEmailAddress } from "@mailflare/plu
 import { getMailboxAccessLevel, hasMailboxPermission, listAccessibleMailboxes } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 import { scopeUnifiedMailboxes } from "@mailflare/plugin-sdk/host/lib/plugins/host";
 import { tracksAccountIdentity } from "@mailflare/plugin-sdk/host/lib/profile/identity-utils";
-import { buildSearchConditions } from "@mailflare/plugin-sdk/host/lib/search/conditions";
+import { buildSearchConditionsForScope } from "@mailflare/plugin-sdk/host/lib/search/conditions";
 import { getRequestTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { scheduledMessageCondition } from "@mailflare/plugin-sdk/host/lib/email/scheduled";
 import { selectInBatches } from "@mailflare/plugin-sdk/host/lib/db-params";
@@ -65,6 +65,7 @@ async function getHandler(request: Request) {
 	const allMailboxIds = accessibleMailboxes.map((mailbox) => mailbox.id);
 	const accessibleMailboxIds = mailboxId ? allMailboxIds : await scopeUnifiedMailboxes(env, user, allMailboxIds);
 	const conditions: SQL[] = [];
+	let scopeMailboxIds: string[] = [];
 	if (mailboxId) {
 		const mailbox = accessibleMailboxes.find((mailbox) => mailbox.id === mailboxId);
 		// Reuse this request's authorization; retain the fallback for mailboxes
@@ -76,8 +77,10 @@ async function getHandler(request: Request) {
 			return NextResponse.json({ error: "Mailbox not found" }, { status: 404 });
 		}
 		conditions.push(eq(messages.mailboxId, mailboxId));
+		scopeMailboxIds = [mailboxId];
 	} else if (accessibleMailboxIds.length > 0) {
 		conditions.push(inArray(messages.mailboxId, accessibleMailboxIds));
+		scopeMailboxIds = accessibleMailboxIds;
 	} else {
 		conditions.push(eq(messages.userId, user.id));
 	}
@@ -91,16 +94,20 @@ async function getHandler(request: Request) {
 	}
 	if (labelId) {
 		conditions.push(hasLabelId(labelId));
-		if (!status) conditions.push(inLabelView);
+		conditions.push(inLabelView);
 	}
 	if (status) {
 		conditions.push(eq(messages.status, status));
+		// A system folder never includes mail filed in a user folder.
+		if (!folderId && !labelId && (status === "sent" || status === "archived" || status === "spam" || status === "trash")) {
+			conditions.push(inSystemFolder(status === "archived" ? "archive" : status));
+		}
 	}
 	// Composer templates are stored as messages but never listed.
 	if (status !== "template") {
 		conditions.push(ne(messages.status, "template"));
 	}
-	if (status === "received" && !folderId) {
+	if (status === "received" && !folderId && !labelId) {
 		conditions.push(inSystemFolder("inbox"));
 		conditions.push(or(isNull(messages.snoozedUntil), lte(messages.snoozedUntil, new Date()))!);
 		// Promotions is its own view, only for mailboxes that turned it on; the Inbox hides what `separate` mailboxes moved there.
@@ -131,7 +138,7 @@ async function getHandler(request: Request) {
 	if (read === "read") {
 		conditions.push(eq(messages.read, true));
 		// A conversation with anything unread is listed as unread only, never in both.
-		if (groupByThread && status === "received" && !folderId) {
+		if (groupByThread && status === "received" && !folderId && !labelId) {
 			const other = aliasedTable(messages, "unread_member");
 			conditions.push(notExists(db.select({ id: other.id }).from(other).where(and(
 				eq(other.threadId, messages.threadId),
@@ -147,9 +154,12 @@ async function getHandler(request: Request) {
 		conditions.push(eq(messages.read, false));
 	}
 	if (query || title) {
-		// Operators (from:, has:attachment, before:) and free text go through the
+		// Operators (from:, has:attachment, before:, in:, label:) and free text go through the
 		// full-text index; `title` is the legacy subject filter and is folded in.
-		conditions.push(...buildSearchConditions(title ? `${query ?? ""} subject:"${title}"` : query ?? "", getRequestTimeZone(request, user.timeZone)));
+		conditions.push(...await buildSearchConditionsForScope(db, title ? `${query ?? ""} subject:"${title}"` : query ?? "", {
+			timeZone: getRequestTimeZone(request, user.timeZone),
+			mailboxIds: scopeMailboxIds,
+		}));
 	}
 	const where = and(...conditions);
 	const memberWhere = and(...memberConditions);
@@ -314,7 +324,7 @@ async function getHandler(request: Request) {
 			...(rowMemberIds.some((id) => inviteMessageIds.has(id)) ? { hasInvite: true } : {}),
 			...(decorations.has(message.id) ? { plugins: decorations.get(message.id) } : {}),
 			...(noteSummaries.has(message.id) ? { noteCount: noteSummaries.get(message.id)!.count, notePreview: noteSummaries.get(message.id)!.preview } : {}),
-			...(rowLabels.has(message.id) ? { labels: rowLabels.get(message.id) } : {}),
+			labels: rowLabels.get(message.id) ?? [],
 			fromContactName:
 				(message.direction === "outbound" ? accountName : null) ??
 				getPartyDisplayName(message.fromAddr, contactMap?.get(normalizeEmailAddress(message.fromAddr))),

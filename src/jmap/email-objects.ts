@@ -4,7 +4,7 @@ import { parseEmailAddressParts, splitEmailAddressList } from "@mailflare/plugin
 import { htmlToReadableText } from "@mailflare/plugin-sdk/host/lib/email/reply-content-utils";
 import type { PromotionMode } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
 import { KEYWORD_DRAFT, KEYWORD_FLAGGED, KEYWORD_PROMOTION, KEYWORD_SEEN } from "./constants";
-import { attachmentBlobId, encodeMailboxRef, messageBlobId, roleShowsLabels, statusToRole } from "./ids";
+import { attachmentBlobId, encodeMailboxRef, messageBlobId, statusToRole } from "./ids";
 import type { EmailAddressObject, EmailBodyPart, JmapContext } from "./types";
 
 type MessageRow = typeof messages.$inferSelect;
@@ -19,25 +19,32 @@ export function toAddressObjects(value: string | null | undefined): EmailAddress
 	});
 }
 
-/** The system mailbox the message is in, or its old folder, and the labels of its conversation. */
-export function mailboxIdsFor(row: MessageRow, labelIds: string[] = []): Record<string, boolean> {
+/** The one mailbox the message is in: its folder, or the system mailbox of its status. */
+export function mailboxIdsFor(row: MessageRow): Record<string, boolean> {
 	if (!row.mailboxId) return {};
+	if (row.folderId) return { [encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId: row.folderId })]: true };
 	const role = statusToRole(row.status);
-	const ids: Record<string, boolean> = {};
-	if (row.folderId) ids[encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId: row.folderId })] = true;
-	else if (role) ids[encodeMailboxRef({ kind: "role", mailboxId: row.mailboxId, role })] = true;
-	if (role && !roleShowsLabels(role)) return ids;
-	for (const folderId of labelIds) ids[encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId })] = true;
-	return ids;
+	if (!role) return {};
+	return { [encodeMailboxRef({ kind: "role", mailboxId: row.mailboxId, role })]: true };
 }
 
-/** `$promotion` appears only where the mailbox's Promotions mode is not off; `modes` is `loadPromotionModes` for the rows' mailboxes. */
-export function keywordsFor(row: MessageRow, modes?: ReadonlyMap<string, PromotionMode>): Record<string, boolean> {
+/**
+ * The Email's keywords: system flags derived from its columns, plus its own
+ * label keywords. Trash and spam hide their labels until the mail returns.
+ */
+export function keywordsFor(row: MessageRow, modes?: ReadonlyMap<string, PromotionMode>, labelKeywords: string[] = []): Record<string, boolean> {
 	const keywords: Record<string, boolean> = {};
 	if (row.read || row.direction === "outbound") keywords[KEYWORD_SEEN] = true;
 	if (row.starred) keywords[KEYWORD_FLAGGED] = true;
-	if (row.status === "draft") keywords[KEYWORD_DRAFT] = true;
+	if (row.status === "draft" || row.status === "template") keywords[KEYWORD_DRAFT] = true;
 	if (row.category === "promotions" && row.mailboxId && (modes?.get(row.mailboxId) ?? "off") !== "off") keywords[KEYWORD_PROMOTION] = true;
+	const showsLabels = row.status !== "trash" && row.status !== "spam";
+	if (showsLabels) {
+		for (const keyword of labelKeywords) {
+			const normalized = keyword.toLowerCase();
+			if (!normalized.startsWith("$")) keywords[normalized] = true;
+		}
+	}
 	return keywords;
 }
 
@@ -75,7 +82,7 @@ function attachmentPart(attachment: AttachmentRow): EmailBodyPart {
  * text and HTML Mailflare keeps; attachments become parts with blob ids the
  * download endpoint understands. Property filtering happens in the caller.
  */
-export function buildEmailObject(row: MessageRow, attachments: AttachmentRow[], options: { fetchBodies: boolean; maxBodyValueBytes: number; promotionModes?: ReadonlyMap<string, PromotionMode>; labelIds?: string[] }) {
+export function buildEmailObject(row: MessageRow, attachments: AttachmentRow[], options: { fetchBodies: boolean; maxBodyValueBytes: number; promotionModes?: ReadonlyMap<string, PromotionMode>; labelKeywords?: string[] }) {
 	const text = row.textBody ?? "";
 	const html = row.htmlBody ?? "";
 	const textSize = new TextEncoder().encode(text).length;
@@ -118,8 +125,8 @@ export function buildEmailObject(row: MessageRow, attachments: AttachmentRow[], 
 		id: row.id,
 		blobId: messageBlobId(row.id),
 		threadId: threadIdFor(row),
-		mailboxIds: mailboxIdsFor(row, options.labelIds),
-		keywords: keywordsFor(row, options.promotionModes),
+		mailboxIds: mailboxIdsFor(row),
+		keywords: keywordsFor(row, options.promotionModes, options.labelKeywords),
 		size,
 		receivedAt: sentAt,
 		messageId: stripBrackets(row.providerMessageId) ? [stripBrackets(row.providerMessageId)!] : null,

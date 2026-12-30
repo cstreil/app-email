@@ -1,5 +1,5 @@
 import { jmapOrigin } from "@mailflare/plugin-sdk/host/lib/email/jmap-shared";
-import { CAPABILITY_CORE, CAPABILITY_MAIL, CAPABILITY_SUBMISSION, LIMITS } from "./constants";
+import { CAPABILITY_CORE, CAPABILITY_LABELS, CAPABILITY_MAIL, CAPABILITY_SUBMISSION, LIMITS } from "./constants";
 import type { JmapContext } from "./types";
 
 export { jmapOrigin, jmapSessionUrl } from "@mailflare/plugin-sdk/host/lib/email/jmap-shared";
@@ -21,6 +21,7 @@ export function buildSession(ctx: JmapContext, sessionState: string) {
 			},
 			[CAPABILITY_MAIL]: {},
 			[CAPABILITY_SUBMISSION]: {},
+			[CAPABILITY_LABELS]: {},
 		},
 		accounts: {
 			[ctx.accountId]: {
@@ -29,23 +30,25 @@ export function buildSession(ctx: JmapContext, sessionState: string) {
 				isReadOnly: false,
 				accountCapabilities: {
 					[CAPABILITY_MAIL]: {
-						maxMailboxesPerEmail: 1,
-						maxMailboxDepth: 2,
+						maxMailboxesPerEmail: LIMITS.maxMailboxesPerEmail,
+						maxMailboxDepth: LIMITS.maxMailboxDepth,
 						maxSizeMailboxName: 80,
 						maxSizeAttachmentsPerEmail: LIMITS.maxSizeAttachmentsPerEmail,
-						emailQuerySortOptions: ["receivedAt", "sentAt", "subject", "from", "size", "hasKeyword"],
+						emailQuerySortOptions: ["receivedAt", "sentAt", "subject", "from", "to", "size", "hasKeyword", "allInThreadHaveKeyword", "someInThreadHaveKeyword"],
 						mayCreateTopLevelMailbox: false,
 					},
 					[CAPABILITY_SUBMISSION]: {
 						maxDelayedSend: 0,
 						submissionExtensions: {},
 					},
+					[CAPABILITY_LABELS]: {},
 				},
 			},
 		},
 		primaryAccounts: {
 			[CAPABILITY_MAIL]: ctx.accountId,
 			[CAPABILITY_SUBMISSION]: ctx.accountId,
+			[CAPABILITY_LABELS]: ctx.accountId,
 		},
 		username: ctx.auth.email,
 		apiUrl: `${base}/api`,

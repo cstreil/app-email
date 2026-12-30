@@ -1,8 +1,8 @@
-import { isArgumentObject, responseMap, unescapeJsonPointer, validateEmailQueryArguments } from "./request-utils";
+import { isArgumentObject, responseMap, validateEmailQueryArguments } from "./request-utils";
 import { and, asc, count, countDistinct, desc, eq, inArray, sql } from "drizzle-orm";
 import { emailChangesSince, threadChangesSince } from "./changes";
-import { folders, labels, messages } from "@mailflare/plugin-sdk/host/db/schema";
-import { DRAFT_FILTER_PARAMS, draftsVisibleTo, isOthersDraft, logMessageHidden, privateDraftForStatus } from "@mailflare/plugin-sdk/host/lib/email/draft-access";
+import { messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { DRAFT_FILTER_PARAMS, draftsVisibleTo, isOthersDraft } from "@mailflare/plugin-sdk/host/lib/email/draft-access";
 import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { buildSnippet, parseRawMime } from "@mailflare/plugin-sdk/host/lib/email/parse";
 import { getAuthorizedSenderAddress } from "@mailflare/plugin-sdk/host/lib/email/sender";
@@ -11,29 +11,35 @@ import { resolveThreadId } from "@mailflare/plugin-sdk/host/lib/email/threading"
 import { MAX_ATTACHMENT_COUNT, storeMessageAttachments } from "@mailflare/plugin-sdk/host/lib/email/attachments";
 import { getOutboundAttachmentMaxMb } from "@mailflare/plugin-sdk/host/lib/email/attachment-policy";
 import { deleteMessageWithObjects } from "@mailflare/plugin-sdk/host/lib/email/message-cleanup";
-import { labelsForRows, setConversationLabel } from "@mailflare/plugin-sdk/host/lib/labels/service";
-import { conversationForUser } from "@mailflare/plugin-sdk/host/lib/notes/service";
-import { LIMITS, KEYWORD_FLAGGED, KEYWORD_SEEN } from "./constants";
+import { setMessageLabels } from "@mailflare/plugin-sdk/host/lib/labels/service";
+import { KEYWORD_FLAGGED, KEYWORD_SEEN, LIMITS } from "./constants";
 import { JmapError, invalidArguments } from "./errors";
-import { decodeBlobId, encodeMailboxRef, roleToStatus } from "./ids";
-import { resolveMailboxPatch } from "./mailbox-patch";
+import { decodeBlobId, decodeMailboxRef } from "./ids";
+import { parseMailboxPatch, planMailboxMove } from "./mailbox-patch";
 import { resolveReplyDraftThread } from "./draft-thread-utils";
 import { buildEmailObject, loadAttachmentsByMessage, resolveHeaderProperty } from "./email-objects";
-import { importFlags, parseReceivedAt, resolveDraftsMailbox } from "./email-import-utils";
+import { parseReceivedAt, resolveDraftsMailbox, resolveImportMailbox } from "./email-import-utils";
 import { filterToSql, mailboxRefCondition, sortToSql, tieBreakToSql } from "./email-query";
 import { getEmailState } from "./state";
 import { cachedForState } from "./state-cache";
-import { loadPromotionModes } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
-import { listAccessibleMailboxIdSet, listJmapMailboxes } from "./access";
-import { deleteUpload, openUpload, readUpload, storeRawDraftMime } from "./blobs";
-import type { Comparator, EmailAddressObject, Filter, JmapContext, JmapMethodHandler, JmapSetError } from "./types";
+import { loadPromotionModes, type PromotionMode } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
+import { findFolder, listAccessibleMailboxIdSet, listJmapMailboxes } from "./access";
+import { deleteUpload, openUpload, readUpload, storeRawDraftMime, storeRawImportMime } from "./blobs";
+import { labelKeywordsForMessages, labelsOfMessage } from "./labels";
+import { parseKeywordInput, parseKeywordUpdate, splitKeywords } from "./keywords";
+import { ensureLabelsForKeywords, keywordLimitError, planKeywordUpdate, type LabelKeywordPlan } from "./email-keywords";
+import type { AccessibleMailbox, Comparator, EmailAddressObject, Filter, JmapContext, JmapMethodHandler, JmapSetError } from "./types";
 import type { AttachmentContent } from "@mailflare/plugin-sdk/host/lib/email/attachment-types";
 
 type MessageRow = typeof messages.$inferSelect;
 
-/** The columns a draft row is made of, shared by `Email/set` create and `Email/import`. */
-type DraftRow = {
+type InsertMessageRow = {
+	userId?: string;
 	mailboxId: string;
+	direction: "inbound" | "outbound";
+	folderId?: string | null;
+	status: string;
+	privateDraft?: boolean;
 	fromAddr: string;
 	toAddr: string;
 	ccAddr: string | null;
@@ -43,22 +49,24 @@ type DraftRow = {
 	htmlBody: string | null;
 	inReplyTo: string | null;
 	references: string | null;
-	read?: boolean;
-	starred?: boolean;
-	threadId?: string | null;
-	providerMessageId?: string | null;
-	rawR2Key?: string | null;
+	read: boolean;
+	starred: boolean;
+	threadId: string | null;
+	providerMessageId: string | null;
+	rawR2Key: string | null;
 	createdAt?: Date;
 };
 
-/** Insert a draft and return its id. Drafts are outbound mail that has not been sent. */
-async function insertDraft(ctx: JmapContext, row: DraftRow): Promise<string> {
+async function insertMessage(ctx: JmapContext, row: InsertMessageRow): Promise<string> {
 	const id = newId("msg");
 	await ctx.db.insert(messages).values({
 		id,
-		userId: ctx.auth.userId,
+		userId: row.userId ?? ctx.auth.userId,
 		mailboxId: row.mailboxId,
-		direction: "outbound",
+		direction: row.direction,
+		folderId: row.folderId ?? null,
+		status: row.status,
+		privateDraft: row.privateDraft ?? false,
 		fromAddr: row.fromAddr,
 		toAddr: row.toAddr,
 		ccAddr: row.ccAddr,
@@ -67,15 +75,13 @@ async function insertDraft(ctx: JmapContext, row: DraftRow): Promise<string> {
 		snippet: buildSnippet(row.textBody, row.htmlBody),
 		textBody: row.textBody,
 		htmlBody: row.htmlBody,
-		status: "draft",
-		privateDraft: true,
-		read: row.read ?? true,
-		starred: row.starred ?? false,
+		read: row.read,
+		starred: row.starred,
 		inReplyTo: row.inReplyTo,
 		references: row.references,
-		threadId: row.threadId ?? null,
-		providerMessageId: row.providerMessageId ?? null,
-		rawR2Key: row.rawR2Key ?? null,
+		threadId: row.threadId,
+		providerMessageId: row.providerMessageId,
+		rawR2Key: row.rawR2Key,
 		...(row.createdAt ? { createdAt: row.createdAt } : {}),
 	});
 	return id;
@@ -118,15 +124,9 @@ export async function loadMessages(ctx: JmapContext, ids: string[]): Promise<Mes
 type Row = typeof messages.$inferSelect;
 
 /** Modes of the mailboxes that hold a promotion among `rows`, for the `$promotion` keyword; no query when there is none. */
-async function promotionModesOf(ctx: JmapContext, rows: Row[]) {
+async function promotionModesOf(ctx: JmapContext, rows: Row[]): Promise<ReadonlyMap<string, PromotionMode> | undefined> {
 	const ids = [...new Set(rows.filter((row) => row.category === "promotions" && row.mailboxId).map((row) => row.mailboxId!))];
 	return ids.length ? loadPromotionModes(ctx.db, ids) : undefined;
-}
-
-/** The label ids of each row's conversation, by message id. */
-async function labelIdsOf(ctx: JmapContext, rows: Row[]): Promise<Map<string, string[]>> {
-	const labels = await labelsForRows(ctx.db, rows);
-	return new Map(Array.from(labels, ([id, chips]) => [id, chips.map((chip) => chip.id)]));
 }
 
 export const emailGet: JmapMethodHandler = async (ctx, args) => {
@@ -140,11 +140,11 @@ export const emailGet: JmapMethodHandler = async (ctx, args) => {
 	const rows = await loadMessages(ctx, ids);
 	const attachments = await loadAttachmentsByMessage(ctx, rows.map((row) => row.id));
 	const promotionModes = await promotionModesOf(ctx, rows);
-	const labelIds = !properties || properties.includes("mailboxIds") ? await labelIdsOf(ctx, rows) : undefined;
+	const labelKeywords = !properties || properties.includes("keywords") ? await labelKeywordsForMessages(ctx, rows.map((row) => row.id)) : undefined;
 	const found = new Set<string>();
 	const list = rows.map((row) => {
 		found.add(row.id);
-		const full = buildEmailObject(row, attachments.get(row.id) ?? [], { fetchBodies, maxBodyValueBytes, promotionModes, labelIds: labelIds?.get(row.id) });
+		const full = buildEmailObject(row, attachments.get(row.id) ?? [], { fetchBodies, maxBodyValueBytes, promotionModes, labelKeywords: labelKeywords?.get(row.id) });
 		if (!properties) return full;
 		const picked: Record<string, unknown> = { id: row.id };
 		for (const key of properties) {
@@ -170,7 +170,7 @@ export const emailQuery: JmapMethodHandler = async (ctx, args) => {
 	const filter = filterToSql(args.filter as Filter | null | undefined, new Set(accessibleIds), ctx.auth.userId);
 	const where = filter ? and(condition, filter) : condition;
 	const sort = args.sort as Comparator[] | null | undefined;
-	const order = [...sortToSql(sort), tieBreakToSql(sort)];
+	const order = [...sortToSql(sort, ctx.auth.userId), tieBreakToSql(sort)];
 	const collapse = !!args.collapseThreads;
 	const limit = Math.min(Math.max(Number(args.limit ?? LIMITS.maxQueryLimit), 0), LIMITS.maxQueryLimit);
 	let position = Number(args.position ?? 0);
@@ -179,7 +179,7 @@ export const emailQuery: JmapMethodHandler = async (ctx, args) => {
 	// The answer follows from the stored messages and labels alone, so it is kept for as long as the state stands still
 	// (state-cache.ts). `hasAttachment` reads another table, whose rows arrive after the message's own change.
 	const cacheKey = cacheableQuery(args) ? JSON.stringify([args.filter ?? null, args.sort ?? null, collapse]) : null;
-	const cached = <T>(part: string, load: () => Promise<T>) => (cacheKey ? cachedForState(ctx, `email-query:v3\n${part}\n${cacheKey}`, load) : load());
+	const cached = <T>(part: string, load: () => Promise<T>) => (cacheKey ? cachedForState(ctx, `email-query:v4\n${part}\n${cacheKey}`, load) : load());
 	const countTotal = () =>
 		cached("total", async () => {
 			const [row] = await ctx.db.select({ n: collapse ? countDistinct(threadKey) : count() }).from(messages).where(where);
@@ -236,24 +236,6 @@ export const emailChanges: JmapMethodHandler = async (ctx, args) => emailChanges
 export const emailQueryChanges: JmapMethodHandler = async () => {
 	return { type: "cannotCalculateChanges" };
 };
-
-/** Only $seen and $flagged are writable; $promotion and any other keyword in a patch are ignored. */
-export function keywordsFromPatch(patch: Record<string, unknown>): { read?: boolean; starred?: boolean } {
-	const result: { read?: boolean; starred?: boolean } = {};
-	const apply = (keyword: string, value: unknown) => {
-		if (keyword === KEYWORD_SEEN) result.read = !!value;
-		if (keyword === KEYWORD_FLAGGED) result.starred = !!value;
-	};
-	if (patch.keywords && typeof patch.keywords === "object") {
-		const map = patch.keywords as Record<string, boolean>;
-		result.read = !!map[KEYWORD_SEEN];
-		result.starred = !!map[KEYWORD_FLAGGED];
-	}
-	for (const [key, value] of Object.entries(patch)) {
-		if (key.startsWith("keywords/")) apply(unescapeJsonPointer(key.slice("keywords/".length)), value);
-	}
-	return result;
-}
 
 type DraftAttachment = { blobId?: string; name?: string; type?: string; disposition?: string; cid?: string };
 
@@ -328,10 +310,16 @@ function structuredDraftParts(structure: unknown, bodyValues: Record<string, { v
 	return { text, html, attachments };
 }
 
-/** Drafts are the only thing a client creates; everything else is a flag or a move. */
-async function createDraft(ctx: JmapContext, value: Record<string, unknown>, accessible: Set<string>) {
-	const target = resolveDraftsMailbox(value.mailboxIds, accessible);
+/** Drafts are the only thing a client creates; everything else is a flag, a keyword, or a move. */
+async function createDraft(ctx: JmapContext, value: Record<string, unknown>, writable: Map<string, AccessibleMailbox>) {
+	const target = resolveDraftsMailbox(value.mailboxIds, new Set(writable.keys()));
 	if ("error" in target) return target;
+	const mailbox = writable.get(target.mailboxId)!;
+	const keywords = parseKeywordInput(value.keywords);
+	if ("error" in keywords) return { error: keywords.error };
+	const { system, labels: labelKeywords } = splitKeywords(keywords.keywords);
+	const limit = keywordLimitError({ direction: "outbound", status: "draft", category: null }, system.has(KEYWORD_SEEN), system.has(KEYWORD_FLAGGED), labelKeywords.length);
+	if (limit) return { error: limit };
 	const from = (value.from as EmailAddressObject[] | undefined)?.[0]?.email;
 	if (!from) return { error: { type: "invalidProperties", properties: ["from"] } };
 	let sender: { fromAddr: string; mailboxId: string };
@@ -358,7 +346,7 @@ async function createDraft(ctx: JmapContext, value: Record<string, unknown>, acc
 		return { error: { type: "tooLarge", description: `A message can include at most ${MAX_ATTACHMENT_COUNT} attachments` } };
 	}
 	const references = Array.isArray(value.references) ? (value.references as string[]).join(" ") : null;
-	const row: DraftRow = {
+	const draftRow = {
 		mailboxId: sender.mailboxId,
 		fromAddr: sender.fromAddr,
 		toAddr: addressList(value.to),
@@ -396,8 +384,20 @@ async function createDraft(ctx: JmapContext, value: Record<string, unknown>, acc
 		});
 	}
 	if (missingBlobs.length) return { error: { type: "blobNotFound", notFound: missingBlobs } };
-	row.threadId = await resolveReplyDraftThread(ctx, row.mailboxId, row.inReplyTo, row.references);
-	const id = await insertDraft(ctx, row);
+	const prepared = await ensureLabelsForKeywords(ctx, mailbox, labelKeywords);
+	if ("error" in prepared) return prepared;
+	const threadId = await resolveReplyDraftThread(ctx, draftRow.mailboxId, draftRow.inReplyTo, draftRow.references);
+	const id = await insertMessage(ctx, {
+		...draftRow,
+		direction: "outbound",
+		status: "draft",
+		privateDraft: true,
+		read: keywords.present ? system.has(KEYWORD_SEEN) : true,
+		starred: system.has(KEYWORD_FLAGGED),
+		threadId,
+		providerMessageId: null,
+		rawR2Key: null,
+	});
 
 	if (uploads.length) {
 		try {
@@ -407,6 +407,7 @@ async function createDraft(ctx: JmapContext, value: Record<string, unknown>, acc
 			return { error: { type: "tooLarge", description: error instanceof Error ? error.message : "Attachments rejected" } };
 		}
 	}
+	if (prepared.labels.length) await setMessageLabels(ctx.db, [id], { add: prepared.labels.map((label) => label.id), remove: [] });
 	return { id };
 }
 
@@ -415,7 +416,9 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 	if (args.ifInState && args.ifInState !== oldState) return { type: "stateMismatch" };
 	const accessible = await listAccessibleMailboxIdSet(ctx);
 	const mailboxRows = await listJmapMailboxes(ctx);
-	const writable = new Set(mailboxRows.filter((row) => row.permission !== "read_only").map((row) => row.id));
+	const mailboxById = new Map(mailboxRows.map((row) => [row.id, row]));
+	const writableMailboxes = new Map(mailboxRows.filter((row) => row.permission !== "read_only").map((row) => [row.id, row]));
+	const writable = new Set(writableMailboxes.keys());
 	// Moving or deleting mail needs full_access, as in the REST routes (canManage); delegates keep flags and drafts.
 	const manageable = new Set(mailboxRows.filter((row) => row.permission === "full_access").map((row) => row.id));
 	const created = responseMap<unknown>();
@@ -430,23 +433,26 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 			notCreated[creationId] = { type: "invalidProperties" };
 			continue;
 		}
-		const result = await createDraft(ctx, value, writable);
+		const result = await createDraft(ctx, value, writableMailboxes);
 		if ("error" in result) {
 			notCreated[creationId] = result.error;
 			continue;
 		}
 		ctx.createdIds[creationId] = result.id;
 		const [row] = await loadMessages(ctx, [result.id]);
-		created[creationId] = row ? buildEmailObject(row, [], { fetchBodies: false, maxBodyValueBytes: 0, promotionModes: await promotionModesOf(ctx, [row]), labelIds: (await labelIdsOf(ctx, [row])).get(row.id) }) : { id: result.id };
+		created[creationId] = row
+			? buildEmailObject(row, [], {
+				fetchBodies: false,
+				maxBodyValueBytes: 0,
+				promotionModes: await promotionModesOf(ctx, [row]),
+				labelKeywords: (await labelKeywordsForMessages(ctx, [row.id])).get(row.id),
+			})
+			: { id: result.id };
 	}
 
 	const updates = Object.entries((args.update ?? {}) as Record<string, Record<string, unknown>>);
 	const rows = await loadMessages(ctx, updates.map(([id]) => id));
 	const byId = new Map(rows.map((row) => [row.id, row]));
-	// Read once, before any change: patches are relative to what the client saw, and an update of one message changes
-	// the labels of the others in its conversation.
-	const refiled = new Set(updates.filter(([, patch]) => isArgumentObject(patch) && Object.keys(patch).some((key) => key === "mailboxIds" || key.startsWith("mailboxIds/"))).map(([id]) => id));
-	const labelIds = await labelIdsOf(ctx, rows.filter((row) => refiled.has(row.id)));
 	for (const [id, patch] of updates) {
 		if (!isArgumentObject(patch)) {
 			notUpdated[id] = { type: "invalidProperties" };
@@ -461,67 +467,66 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 			notUpdated[id] = { type: "forbidden" };
 			continue;
 		}
-		const change = resolveMailboxPatch(row, labelIds.get(id) ?? [], patch, accessible);
-		if (change && "error" in change) {
-			notUpdated[id] = change.error;
+		const mailboxRequest = parseMailboxPatch(row, patch);
+		if (mailboxRequest && "error" in mailboxRequest) {
+			notUpdated[id] = mailboxRequest.error;
 			continue;
 		}
-		// Labels need no more than a flag does, as in the web app.
-		if (change?.role && !manageable.has(row.mailboxId)) {
-			notUpdated[id] = { type: "forbidden", description: "Moving mail needs full access to the mailbox" };
-			continue;
-		}
-		let folderTargetId: string | null = null;
-		let realFolderIds = new Set<string>();
-		let labelIdsForMailbox = new Set<string>();
-		if (change?.add.length) {
-			// A folder id in a mailboxIds patch is client input: it must be a folder or label of the message's own mailbox.
-			const knownFolders = await ctx.db.select({ id: folders.id }).from(folders).where(eq(folders.mailboxId, row.mailboxId));
-			const knownLabels = await ctx.db.select({ id: labels.id }).from(labels).where(eq(labels.mailboxId, row.mailboxId));
-			realFolderIds = new Set(knownFolders.map((folder) => folder.id));
-			labelIdsForMailbox = new Set(knownLabels.map((label) => label.id));
-			if (!change.add.every((labelId) => realFolderIds.has(labelId) || labelIdsForMailbox.has(labelId))) {
+		let move: { set: Partial<MessageRow> } | null = null;
+		if (mailboxRequest) {
+			const targetRef = decodeMailboxRef(mailboxRequest.targetId);
+			if (!targetRef || !accessible.has(targetRef.mailboxId)) {
+				notUpdated[id] = { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown mailbox" };
+				continue;
+			}
+			if (targetRef.mailboxId !== row.mailboxId) {
+				notUpdated[id] = { type: "invalidProperties", properties: ["mailboxIds"], description: "Messages cannot move between accounts' mailboxes" };
+				continue;
+			}
+			if (targetRef.kind === "account") {
+				notUpdated[id] = { type: "invalidProperties", properties: ["mailboxIds"], description: "Choose a folder or system mailbox" };
+				continue;
+			}
+			if (targetRef.kind === "folder" && !(await findFolder(ctx, row.mailboxId, targetRef.folderId))) {
 				notUpdated[id] = { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown folder" };
 				continue;
 			}
-			folderTargetId = change.add.find((labelId) => realFolderIds.has(labelId) && !labelIdsForMailbox.has(labelId)) ?? null;
-		}
-		const flags = keywordsFromPatch(patch);
-		const set: Partial<MessageRow> = {};
-		if (flags.read !== undefined) set.read = flags.read;
-		if (flags.starred !== undefined) set.starred = flags.starred;
-		if (folderTargetId) {
-			const status = row.direction === "outbound" ? "sent" : "received";
-			// A folder move is not a send: a private draft stays private wherever it is filed.
-			Object.assign(set, { status, folderId: folderTargetId });
-		} else if (change?.role) {
-			const status = roleToStatus(change.role);
-			Object.assign(set, { status, folderId: null }, privateDraftForStatus(status));
-		}
-		if (Object.keys(set).length) await ctx.db.update(messages).set(set).where(eq(messages.id, id));
-		// Moved into Drafts, the message is gone for the mailbox's other readers.
-		if (set.privateDraft && !row.privateDraft) await logMessageHidden(ctx.db, row);
-		if (change && change.add.length + change.remove.length > 0) {
-			const conversation = await conversationForUser(ctx.db, ctx.auth.user, id);
-			if (conversation) {
-				for (const labelId of change.add) {
-					if (labelId === folderTargetId) continue;
-					await setConversationLabel(ctx.db, conversation, labelId, true);
-				}
-				for (const labelId of change.remove) await setConversationLabel(ctx.db, conversation, labelId, false);
+			if (!manageable.has(row.mailboxId)) {
+				notUpdated[id] = { type: "forbidden", description: "Moving mail needs full access to the mailbox" };
+				continue;
 			}
+			const planned = planMailboxMove(row, targetRef);
+			if ("error" in planned) {
+				notUpdated[id] = planned.error;
+				continue;
+			}
+			move = planned;
 		}
-		if (folderTargetId) {
-			const previousLabels = labelIds.get(id) ?? [];
-			const after = new Set(previousLabels);
-			for (const labelId of change!.remove) after.delete(labelId);
-			for (const labelId of change!.add) if (labelIdsForMailbox.has(labelId)) after.add(labelId);
-			const actual: Record<string, boolean> = { [encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId: folderTargetId })]: true };
-			for (const labelId of after) actual[encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId: labelId })] = true;
-			updated[id] = { mailboxIds: actual };
-		} else {
-			updated[id] = change?.actual ? { mailboxIds: change.actual } : null;
+		const keywordUpdate = parseKeywordUpdate(patch);
+		if (keywordUpdate && "error" in keywordUpdate) {
+			notUpdated[id] = keywordUpdate.error;
+			continue;
 		}
+		let labelChange: LabelKeywordPlan | null = null;
+		if (keywordUpdate) {
+			const currentLabels = await labelsOfMessage(ctx, id, row.mailboxId);
+			const mailbox = mailboxById.get(row.mailboxId)!;
+			const planned = await planKeywordUpdate(ctx, row, keywordUpdate, mailbox, currentLabels);
+			if ("error" in planned) {
+				notUpdated[id] = planned.error;
+				continue;
+			}
+			labelChange = planned;
+		}
+		const set: Partial<MessageRow> = {};
+		if (labelChange?.read !== undefined) set.read = labelChange.read;
+		if (labelChange?.starred !== undefined) set.starred = labelChange.starred;
+		if (move) Object.assign(set, move.set);
+		if (Object.keys(set).length) await ctx.db.update(messages).set(set).where(eq(messages.id, id));
+		if (labelChange && (labelChange.addLabelIds.length || labelChange.removeLabelIds.length)) {
+			await setMessageLabels(ctx.db, [id], { add: labelChange.addLabelIds, remove: labelChange.removeLabelIds });
+		}
+		updated[id] = mailboxRequest?.impliedActual ? { mailboxIds: { [mailboxRequest.targetId]: true } } : null;
 	}
 
 	// JMAP destroy is permanent; Mailflare keeps a trash, so destroy moves there
@@ -536,12 +541,12 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 			continue;
 		}
 		// Delegates may delete their own drafts; anything else needs full_access.
-		const ownDraft = row.status === "draft" && row.userId === ctx.auth.userId;
+		const ownDraft = (row.status === "draft" || row.status === "template") && row.userId === ctx.auth.userId;
 		if (!writable.has(row.mailboxId) || !(manageable.has(row.mailboxId) || ownDraft)) {
 			notDestroyed[id] = { type: "forbidden" };
 			continue;
 		}
-		if (row.status === "trash" || row.status === "draft") await deleteMessageWithObjects(ctx.env, ctx.db, row.id, row.rawR2Key);
+		if (row.status === "trash" || row.status === "draft" || row.status === "template") await deleteMessageWithObjects(ctx.env, ctx.db, row.id, row.rawR2Key);
 		else await ctx.db.update(messages).set({ status: "trash", folderId: null }).where(eq(messages.id, id));
 		destroyed.push(id);
 	}
@@ -554,16 +559,70 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 };
 
 /**
- * Import one uploaded `message/rfc822` blob as a draft (RFC 8621 §4.8). Clients
- * that compose MIME locally send by uploading it, importing it into Drafts and
- * then submitting it, so this is the first half of their send path. The raw
- * bytes are kept verbatim under `drafts/` and the parsed headers fill the
- * columns the rest of Mailflare reads, including `providerMessageId`, which is
- * what lets a client find its own draft again with a Message-ID header filter.
+ * Import one uploaded `message/rfc822` blob (RFC 8621 §4.8) into any mailbox the
+ * key can write to. Into Drafts it keeps the draft behaviour: raw bytes under
+ * `drafts/`, the From must be an allowed sender, and the row is private to its
+ * author. Other targets keep the raw bytes under `imports/` and file the
+ * message in the system folder or folder named by mailboxIds.
  */
-async function importEmail(ctx: JmapContext, value: Record<string, unknown>, writable: Set<string>): Promise<{ id: string } | { error: JmapSetError }> {
-	const target = resolveDraftsMailbox(value.mailboxIds, writable);
+async function importEmail(
+	ctx: JmapContext,
+	value: Record<string, unknown>,
+	writable: Set<string>,
+	mailboxById: Map<string, AccessibleMailbox>,
+): Promise<{ id: string } | { error: JmapSetError }> {
+	const target = resolveImportMailbox(value.mailboxIds, writable);
 	if ("error" in target) return target;
+	const ref = target.ref;
+	if (ref.kind === "account") return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Choose a folder or system mailbox" } };
+	const mailbox = mailboxById.get(target.mailboxId)!;
+	if (ref.kind === "folder" && !(await findFolder(ctx, mailbox.id, ref.folderId))) {
+		return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown folder" } };
+	}
+	const keywords = parseKeywordInput(value.keywords);
+	if ("error" in keywords) return { error: keywords.error };
+	const { system, labels: labelKeywords } = splitKeywords(keywords.keywords);
+
+	const isDraft = ref.kind === "role" && ref.role === "drafts";
+	let status: string;
+	let direction: "inbound" | "outbound";
+	let folderId: string | null = null;
+	let privateDraft = false;
+	if (ref.kind === "folder") {
+		status = "received";
+		direction = "inbound";
+		folderId = ref.folderId;
+	} else {
+		switch (ref.role) {
+			case "drafts":
+				status = "draft";
+				direction = "outbound";
+				privateDraft = true;
+				break;
+			case "sent":
+				status = "sent";
+				direction = "outbound";
+				break;
+			case "inbox":
+				status = "received";
+				direction = "inbound";
+				break;
+			case "archive":
+				status = "archived";
+				direction = "inbound";
+				break;
+			case "junk":
+				status = "spam";
+				direction = "inbound";
+				break;
+			case "trash":
+				status = "trash";
+				direction = "inbound";
+				break;
+		}
+	}
+	const limit = keywordLimitError({ direction, status, category: null }, system.has(KEYWORD_SEEN), system.has(KEYWORD_FLAGGED), labelKeywords.length);
+	if (limit) return { error: limit };
 
 	const blob = typeof value.blobId === "string" ? decodeBlobId(value.blobId) : null;
 	if (!blob || blob.kind !== "up") return { error: { type: "blobNotFound", description: "blobId must name an upload from this account" } };
@@ -580,17 +639,26 @@ async function importEmail(ctx: JmapContext, value: Record<string, unknown>, wri
 	}
 	if (!parsed.fromAddr) return { error: { type: "invalidEmail", description: "The message has no From header" } };
 
-	let sender: { fromAddr: string; mailboxId: string };
-	try {
-		sender = await getAuthorizedSenderAddress(ctx.env, { userId: ctx.auth.userId, from: parsed.fromAddr, mailboxId: target.mailboxId });
-	} catch (error) {
-		return { error: { type: "forbidden", description: error instanceof Error ? error.message : "Cannot send from that address" } };
+	let fromAddr = parsed.fromAddr;
+	if (isDraft) {
+		try {
+			const sender = await getAuthorizedSenderAddress(ctx.env, { userId: ctx.auth.userId, from: parsed.fromAddr, mailboxId: target.mailboxId });
+			fromAddr = sender.fromAddr;
+		} catch (error) {
+			return { error: { type: "forbidden", description: error instanceof Error ? error.message : "Cannot send from that address" } };
+		}
 	}
+	const prepared = await ensureLabelsForKeywords(ctx, mailbox, labelKeywords);
+	if ("error" in prepared) return prepared;
 
-	const flags = importFlags(value.keywords);
-	const id = await insertDraft(ctx, {
-		mailboxId: sender.mailboxId,
-		fromAddr: sender.fromAddr,
+	const id = await insertMessage(ctx, {
+		userId: isDraft || status === "sent" ? ctx.auth.userId : mailbox.userId,
+		mailboxId: mailbox.id,
+		direction,
+		folderId,
+		status,
+		privateDraft,
+		fromAddr,
 		toAddr: parsed.toAddr ?? "",
 		ccAddr: parsed.ccAddr,
 		bccAddr: parsed.bccAddr,
@@ -599,30 +667,32 @@ async function importEmail(ctx: JmapContext, value: Record<string, unknown>, wri
 		htmlBody: parsed.html,
 		inReplyTo: parsed.inReplyTo,
 		references: parsed.references.length ? parsed.references.join(" ") : null,
-		read: flags.read,
-		starred: flags.starred,
+		read: system.has(KEYWORD_SEEN),
+		starred: system.has(KEYWORD_FLAGGED),
 		// Angle brackets are kept, as inbound rows store them.
 		providerMessageId: parsed.messageId,
 		threadId: await resolveThreadId(ctx.db, {
-			mailboxId: sender.mailboxId,
+			mailboxId: mailbox.id,
 			messageId: parsed.messageId,
 			inReplyTo: parsed.inReplyTo,
 			references: parsed.references,
 		}),
+		rawR2Key: null,
 		createdAt: parseReceivedAt(value.receivedAt) ?? parsed.date ?? new Date(),
 	});
 
 	// Nothing may be left half-imported, so the row and the bytes go together.
 	let rawR2Key: string | null = null;
 	try {
-		rawR2Key = await storeRawDraftMime(ctx, id, upload.content);
+		rawR2Key = isDraft ? await storeRawDraftMime(ctx, id, upload.content) : await storeRawImportMime(ctx, id, upload.content);
 		await ctx.db.update(messages).set({ rawR2Key }).where(eq(messages.id, id));
 		if (parsed.attachments.length) await storeMessageAttachments(ctx.env, id, parsed.attachments);
+		if (prepared.labels.length) await setMessageLabels(ctx.db, [id], { add: prepared.labels.map((label) => label.id), remove: [] });
 	} catch (error) {
 		try {
 			await deleteMessageWithObjects(ctx.env, ctx.db, id, rawR2Key);
 		} catch (cleanupError) {
-			console.error(`Failed to clean up rejected Email/import draft ${id}`, cleanupError);
+			console.error(`Failed to clean up rejected Email/import message ${id}`, cleanupError);
 		}
 		return { error: { type: "tooLarge", description: error instanceof Error ? error.message : "Attachments rejected" } };
 	}
@@ -631,7 +701,7 @@ async function importEmail(ctx: JmapContext, value: Record<string, unknown>, wri
 		await deleteUpload(ctx, blob.id);
 	} catch (error) {
 		// The import is already complete. Failing it here would make a client retry
-		// and create a duplicate draft merely because temporary cleanup failed.
+		// and create a duplicate merely because temporary cleanup failed.
 		console.warn(`Failed to delete claimed JMAP upload ${blob.id}`, error);
 	}
 	return { id };
@@ -642,7 +712,9 @@ export const emailImport: JmapMethodHandler = async (ctx, args) => {
 	if (args.ifInState && args.ifInState !== oldState) return { type: "stateMismatch" };
 	const emails = (args.emails ?? {}) as Record<string, Record<string, unknown>>;
 	if (Object.keys(emails).length > LIMITS.maxObjectsInSet) throw new JmapError("requestTooLarge");
-	const writable = new Set((await listJmapMailboxes(ctx)).filter((row) => row.permission !== "read_only").map((row) => row.id));
+	const mailboxRows = await listJmapMailboxes(ctx);
+	const writable = new Set(mailboxRows.filter((row) => row.permission !== "read_only").map((row) => row.id));
+	const mailboxById = new Map(mailboxRows.map((row) => [row.id, row]));
 	const created = responseMap<unknown>();
 	const notCreated = responseMap<unknown>();
 
@@ -651,7 +723,7 @@ export const emailImport: JmapMethodHandler = async (ctx, args) => {
 			notCreated[creationId] = { type: "invalidProperties" };
 			continue;
 		}
-		const result = await importEmail(ctx, value, writable);
+		const result = await importEmail(ctx, value, writable, mailboxById);
 		if ("error" in result) {
 			notCreated[creationId] = result.error;
 			continue;
@@ -663,7 +735,12 @@ export const emailImport: JmapMethodHandler = async (ctx, args) => {
 			continue;
 		}
 		// The same values Email/get would answer, so the client can act on them straight away.
-		const object = buildEmailObject(row, (await loadAttachmentsByMessage(ctx, [row.id])).get(row.id) ?? [], { fetchBodies: false, maxBodyValueBytes: 0, promotionModes: await promotionModesOf(ctx, [row]) });
+		const object = buildEmailObject(row, (await loadAttachmentsByMessage(ctx, [row.id])).get(row.id) ?? [], {
+			fetchBodies: false,
+			maxBodyValueBytes: 0,
+			promotionModes: await promotionModesOf(ctx, [row]),
+			labelKeywords: (await labelKeywordsForMessages(ctx, [row.id])).get(row.id),
+		});
 		created[creationId] = { id: object.id, blobId: object.blobId, threadId: object.threadId, size: object.size };
 	}
 

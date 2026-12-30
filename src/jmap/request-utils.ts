@@ -96,8 +96,11 @@ export function tryDecodeURIComponent(value: string): string | null {
 	}
 }
 
-/** EventSource poll interval in seconds: default 30, minimum 10, and never NaN or infinite. */
+/** EventSource ping interval in seconds: 0 disables pings, default 30, minimum 10 for positive values. */
 export function parsePingSeconds(raw: string | null): number {
-	const value = Number(raw || 30);
-	return Number.isFinite(value) ? Math.max(value, 10) : 30;
+	if (raw === null || raw === undefined || raw === "") return 30;
+	const value = Number(raw);
+	if (!Number.isFinite(value) || value < 0) return 30;
+	if (value === 0) return 0;
+	return Math.max(Math.floor(value), 10);
 }

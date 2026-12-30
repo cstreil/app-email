@@ -1,7 +1,6 @@
 import { aliasedTable, and, asc, desc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, ne, not, notInArray, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { labels, mailboxPromotionSettings, messageAttachments, messageLabels, messages } from "@mailflare/plugin-sdk/host/db/schema";
-import { hasLabelId } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
 import { inFolder, inSystemFolder } from "@mailflare/plugin-sdk/host/lib/messages/place";
 import { concatText, containsLike, escapeLike, insensitiveLike as like, matchEverything, matchNothing } from "@mailflare/plugin-sdk/host/db/sql";
 import { KEYWORD_DRAFT, KEYWORD_FLAGGED, KEYWORD_PROMOTION, KEYWORD_SEEN } from "./constants";
@@ -9,8 +8,6 @@ import { invalidArguments, unsupportedFilter } from "./errors";
 import { normalizeMessageId } from "@mailflare/plugin-sdk/host/lib/email/threading";
 import { decodeMailboxRef, LABELLESS_STATUSES } from "./ids";
 import type { Comparator, Filter, FilterCondition, MailboxRef } from "./types";
-
-const showsLabels = notInArray(messages.status, [...LABELLESS_STATUSES]);
 
 function placeOfRole(role: "inbox" | "sent" | "drafts" | "archive" | "junk" | "trash"): "inbox" | "sent" | "drafts" | "archive" | "spam" | "trash" {
 	if (role === "junk") return "spam";
@@ -21,28 +18,22 @@ function placeOfRole(role: "inbox" | "sent" | "drafts" | "archive" | "junk" | "t
 export function mailboxRefCondition(ref: MailboxRef): SQL {
 	const base = eq(messages.mailboxId, ref.mailboxId);
 	if (ref.kind === "account") return base;
-	// A folder ref can name a real folder or, until labels become keywords, a label.
-	if (ref.kind === "folder") return and(base, or(inFolder(ref.folderId), and(showsLabels, hasLabelId(ref.folderId))))!;
+	if (ref.kind === "folder") return and(base, inFolder(ref.folderId))!;
 	return and(base, inSystemFolder(placeOfRole(ref.role)))!;
 }
 
 /**
- * RFC 8621 §4.4.1 `inMailboxOtherThan`: the message is in at least one mailbox that is not listed, so
- * labelled inbox mail still matches when only its label (or only the inbox) is listed. `refs` are the
- * listed mailboxes of one address; mail of other addresses always matches.
+ * RFC 8621 §4.4.1 `inMailboxOtherThan`: the message is in at least one mailbox that is not listed.
+ * `refs` are the listed mailboxes of one address; mail of other addresses always matches.
  */
 function outsideMailboxes(mailboxId: string, refs: MailboxRef[]): SQL {
 	const base = eq(messages.mailboxId, mailboxId);
 	if (refs.some((ref) => ref.kind === "account")) return not(base);
 	const listedFolders = refs.flatMap((ref) => (ref.kind === "folder" ? [ref.folderId] : []));
-	const listedRoles = refs.filter((ref) => ref.kind === "role").map(mailboxRefCondition);
+	const listedRoles = refs.flatMap((ref) => (ref.kind === "role" ? [inSystemFolder(placeOfRole(ref.role))] : []));
 	const inUnlistedRole = listedRoles.length ? and(sql`${messages.folderId} is null`, not(or(...listedRoles)!)) : sql`${messages.folderId} is null`;
 	const inUnlistedFolder = listedFolders.length ? and(sql`${messages.folderId} is not null`, notInArray(messages.folderId, listedFolders)) : sql`${messages.folderId} is not null`;
-	const hasUnlistedLabel = and(showsLabels, inArray(
-		messages.id,
-		sql`(SELECT ${messageLabels.messageId} FROM ${messageLabels} WHERE ${messageLabels.mailboxId} = ${messages.mailboxId}${listedFolders.length ? sql` AND ${notInArray(messageLabels.labelId, listedFolders)}` : sql``})`,
-	));
-	return or(not(base), inUnlistedRole, inUnlistedFolder, hasUnlistedLabel)!;
+	return or(not(base), inUnlistedRole, inUnlistedFolder)!;
 }
 
 type MessagesTable = typeof messages;
@@ -50,27 +41,42 @@ type MessagesTable = typeof messages;
 /** Whether the row's mailbox has Promotions turned on. */
 const promotionsOn = (table: MessagesTable) => exists(sql`(SELECT 1 FROM ${mailboxPromotionSettings} WHERE ${mailboxPromotionSettings.mailboxId} = ${table.mailboxId} AND ${mailboxPromotionSettings.mode} <> 'off')`);
 
+const showsLabelsOf = (table: MessagesTable) => notInArray(table.status, [...LABELLESS_STATUSES]);
+
+/** A label keyword is a label row of the same mailbox with that keyword, shown only where labels show. */
+function labelKeywordCondition(keyword: string, present: boolean, table: MessagesTable): SQL {
+	const has = inArray(
+		table.id,
+		sql`(SELECT ${messageLabels.messageId} FROM ${messageLabels} INNER JOIN ${labels} ON ${labels.id} = ${messageLabels.labelId} AND ${labels.mailboxId} = ${messageLabels.mailboxId} WHERE lower(${labels.keyword}) = ${keyword})`,
+	);
+	return present ? and(showsLabelsOf(table), has)! : or(not(showsLabelsOf(table)), not(has))!;
+}
+
 export function keywordCondition(keyword: string, present: boolean, table: MessagesTable = messages): SQL {
-	switch (keyword) {
+	const normalized = typeof keyword === "string" ? keyword.toLowerCase() : "";
+	switch (normalized) {
 		case KEYWORD_SEEN:
 			return present ? or(eq(table.read, true), eq(table.direction, "outbound"))! : and(eq(table.read, false), eq(table.direction, "inbound"))!;
 		case KEYWORD_FLAGGED:
 			return eq(table.starred, present);
 		case KEYWORD_DRAFT:
-			return present ? eq(table.status, "draft") : ne(table.status, "draft");
+			return present ? inArray(table.status, ["draft", "template"]) : notInArray(table.status, ["draft", "template"]);
 		case KEYWORD_PROMOTION:
 			// `primary` (a manual move to Inbox) counts as absent, like an unclassified row, and so does everything in a mailbox whose mode is off.
 			return present ? and(eq(table.category, "promotions"), promotionsOn(table))! : or(isNull(table.category), ne(table.category, "promotions"), not(promotionsOn(table)))!;
 		default:
-			// Unknown keywords are never set, so "has" matches nothing and "not" matches all.
-			return present ? matchNothing : matchEverything;
+			if (!normalized || normalized.startsWith("$")) {
+				// Keywords this server does not store are never set.
+				return present ? matchNothing : matchEverything;
+			}
+			return labelKeywordCondition(normalized, present, table);
 	}
 }
 
 const threadPeer = aliasedTable(messages, "thread_peer");
 
 /** Whether another message of this one's thread (itself included) has, or lacks, the keyword. Other users' private drafts do not count: a reader must not learn they exist. */
-function threadHasMessage(keyword: string, present: boolean, viewerId: string): SQL {
+export function threadHasMessage(keyword: string, present: boolean, viewerId: string): SQL {
 	return exists(
 		sql`(SELECT 1 FROM ${messages} AS ${threadPeer} WHERE ${threadPeer.mailboxId} = ${messages.mailboxId} AND coalesce(${threadPeer.threadId}, ${threadPeer.id}) = coalesce(${messages.threadId}, ${messages.id}) AND (${threadPeer.userId} = ${viewerId} OR NOT ${threadPeer.privateDraft}) AND ${keywordCondition(keyword, present, threadPeer)})`,
 	);
@@ -104,6 +110,11 @@ function headerCondition(header: string[]): SQL {
 	}
 }
 
+function requireKeyword(value: unknown, field: string): string {
+	if (typeof value !== "string" || value.length === 0) throw invalidArguments(`${field} must be a keyword string`);
+	return value;
+}
+
 function conditionToSql(condition: FilterCondition, accessible: Set<string>, viewerId: string): SQL[] {
 	const parts: SQL[] = [];
 	if (condition.inMailbox !== undefined) {
@@ -121,12 +132,12 @@ function conditionToSql(condition: FilterCondition, accessible: Set<string>, vie
 	}
 	if (condition.before) parts.push(lt(messages.createdAt, new Date(condition.before)));
 	if (condition.after) parts.push(gte(messages.createdAt, new Date(condition.after)));
-	if (condition.hasKeyword) parts.push(keywordCondition(condition.hasKeyword, true));
-	if (condition.notKeyword) parts.push(keywordCondition(condition.notKeyword, false));
+	if (condition.hasKeyword !== undefined) parts.push(keywordCondition(requireKeyword(condition.hasKeyword, "hasKeyword"), true));
+	if (condition.notKeyword !== undefined) parts.push(keywordCondition(requireKeyword(condition.notKeyword, "notKeyword"), false));
 	// RFC 8621 §4.4.1: the thread keyword conditions look at every message of the thread.
-	if (condition.someInThreadHaveKeyword) parts.push(threadHasMessage(condition.someInThreadHaveKeyword, true, viewerId));
-	if (condition.allInThreadHaveKeyword) parts.push(not(threadHasMessage(condition.allInThreadHaveKeyword, false, viewerId)));
-	if (condition.noneInThreadHaveKeyword) parts.push(not(threadHasMessage(condition.noneInThreadHaveKeyword, true, viewerId)));
+	if (condition.someInThreadHaveKeyword !== undefined) parts.push(threadHasMessage(requireKeyword(condition.someInThreadHaveKeyword, "someInThreadHaveKeyword"), true, viewerId));
+	if (condition.allInThreadHaveKeyword !== undefined) parts.push(not(threadHasMessage(requireKeyword(condition.allInThreadHaveKeyword, "allInThreadHaveKeyword"), false, viewerId)));
+	if (condition.noneInThreadHaveKeyword !== undefined) parts.push(not(threadHasMessage(requireKeyword(condition.noneInThreadHaveKeyword, "noneInThreadHaveKeyword"), true, viewerId)));
 	if (condition.from) parts.push(containsLike(messages.fromAddr, condition.from));
 	if (condition.to) parts.push(containsLike(messages.toAddr, condition.to));
 	if (condition.cc) parts.push(containsLike(sql`coalesce(${messages.ccAddr}, '')`, condition.cc));
@@ -162,7 +173,7 @@ function conditionToSql(condition: FilterCondition, accessible: Set<string>, vie
 }
 
 /** FilterOperator trees become nested AND/OR/NOT; a bare condition is an AND of its fields. */
-export function filterToSql(filter: Filter | null | undefined, accessible: Set<string>, viewerId: string): SQL | undefined {
+export function filterToSql(filter: Filter | null | undefined, accessible: Set<string>, viewerId = ""): SQL | undefined {
 	if (!filter) return undefined;
 	if ("operator" in filter) {
 		// An empty condition (`{}`) matches every email, so it stays a child instead of being dropped (RFC 8621 4.4.1).
@@ -178,7 +189,7 @@ export function filterToSql(filter: Filter | null | undefined, accessible: Set<s
 	return parts.length ? and(...parts) : undefined;
 }
 
-export function sortToSql(sort: Comparator[] | null | undefined): SQL[] {
+export function sortToSql(sort: Comparator[] | null | undefined, viewerId = ""): SQL[] {
 	const comparators = sort && sort.length ? sort : [{ property: "receivedAt", isAscending: false }];
 	return comparators.map((item) => {
 		// RFC 8620 §5.5: isAscending defaults to true when omitted.
@@ -198,8 +209,14 @@ export function sortToSql(sort: Comparator[] | null | undefined): SQL[] {
 			case "hasKeyword":
 			case "allInThreadHaveKeyword":
 			case "someInThreadHaveKeyword": {
-				const keyword = (item as Comparator & { keyword?: string }).keyword ?? KEYWORD_SEEN;
-				return direction(keyword === KEYWORD_FLAGGED ? messages.starred : messages.read);
+				const keyword = typeof item.keyword === "string" && item.keyword.length ? item.keyword : null;
+				if (!keyword) throw invalidArguments(`A keyword is required to sort by ${item.property}`);
+				const condition = item.property === "hasKeyword"
+					? keywordCondition(keyword, true)
+					: item.property === "allInThreadHaveKeyword"
+						? not(threadHasMessage(keyword, false, viewerId))
+						: threadHasMessage(keyword, true, viewerId);
+				return direction(sql`case when ${condition} then 1 else 0 end`);
 			}
 			default:
 				throw invalidArguments(`Cannot sort by ${item.property}`);

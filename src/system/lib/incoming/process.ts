@@ -167,7 +167,7 @@ export async function processInboundMessage(
 	// adds a label leaves the message in the inbox.
 	const blockedBySpamOrTrash = status === "spam" || status === "trash";
 	const folderId = blockedBySpamOrTrash ? null : destination.folderId ?? null;
-	const ruleLabelId = blockedBySpamOrTrash ? null : destination.labelId ?? null;
+	const ruleLabelIds = blockedBySpamOrTrash ? [] : destination.labelIds;
 	// A contact the database cannot hold (e.g. an over-long address) must not lose the mail.
 	const contact = await upsertContactFromAddress(env, {
 		userId: decision.mailbox.userId,
@@ -237,9 +237,9 @@ export async function processInboundMessage(
 			spamAnalysisError,
 		}).onConflictDoNothing().returning({ id: messages.id });
 		if (!inserted.length) return;
-		if (ruleLabelId) {
+		if (ruleLabelIds.length > 0) {
 			try {
-				await setMessageLabels(db, [messageId], { add: [ruleLabelId], remove: [] });
+				await setMessageLabels(db, [messageId], { add: ruleLabelIds, remove: [] });
 			} catch (error) {
 				if (!isMissingTableError(error)) throw error;
 			}

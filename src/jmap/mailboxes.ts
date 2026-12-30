@@ -1,17 +1,15 @@
-import { isArgumentObject, responseMap } from "./request-utils";
-import { and, count, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
-import { mailboxChangesSince } from "./changes";
-import { folders, labels, messageLabels, messages } from "@mailflare/plugin-sdk/host/db/schema";
-import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
-import { hasLabelId } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
+import { and, count, countDistinct, eq, inArray, sql } from "drizzle-orm";
+import { folders, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { createFolder, deleteFolder, FolderError, updateFolder } from "@mailflare/plugin-sdk/host/lib/folders/service";
 import { draftsVisibleTo } from "@mailflare/plugin-sdk/host/lib/email/draft-access";
-import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
-import { JmapError } from "./errors";
-import { decodeMailboxRef, encodeMailboxRef, LABELLESS_STATUSES, roleToStatus, SYSTEM_ROLES } from "./ids";
+import { invalidArguments } from "./errors";
+import { mailboxChangesSince } from "./changes";
+import { decodeMailboxRef, encodeMailboxRef, SYSTEM_ROLES } from "./ids";
 import { getMailboxState } from "./state";
-import type { AccessibleMailbox, JmapContext, JmapMethodHandler, SystemRole } from "./types";
-import { listFoldersByMailbox, listJmapMailboxes } from "./access";
+import { isArgumentObject, responseMap } from "./request-utils";
+import { findFolder, listFoldersByMailbox, listJmapMailboxes } from "./access";
 import { cachedForState } from "./state-cache";
+import type { AccessibleMailbox, Comparator, JmapContext, JmapMethodHandler, JmapSetError, SystemRole } from "./types";
 
 const ROLE_NAMES: Record<SystemRole, string> = {
 	inbox: "Inbox",
@@ -23,106 +21,95 @@ const ROLE_NAMES: Record<SystemRole, string> = {
 };
 const ROLE_ORDER: Record<SystemRole, number> = { inbox: 1, drafts: 2, sent: 3, archive: 4, junk: 5, trash: 6 };
 
-type Counts = { total: number; unread: number };
+type Counts = { total: number; unread: number; totalThreads: number; unreadThreads: number };
+const ZERO_COUNTS: Counts = { total: 0, unread: 0, totalThreads: 0, unreadThreads: 0 };
 
 /**
- * Per-mailbox tallies in one pass: rows grouped by (mailbox, status, folder)
- * are folded into the JMAP Mailbox each combination belongs to.
+ * Per-mailbox tallies in one pass: rows grouped by (mailbox, folder, system
+ * role) carry message and thread counts with unread sums.
  */
 async function loadCounts(ctx: JmapContext, mailboxIds: string[]): Promise<ReadonlyMap<string, Counts>> {
 	// The grouped scan reads every message of the mailboxes, and clients ask for it on every poll.
 	// Cached as entries: the stored layer keeps JSON.
-	return new Map(await cachedForState(ctx, `mailbox-counts:v2\n${[...mailboxIds].sort().join(",")}`, async () => [...(await scanCounts(ctx, mailboxIds))]));
+	return new Map(await cachedForState(ctx, `mailbox-counts:v3\n${[...mailboxIds].sort().join(",")}`, async () => [...(await scanCounts(ctx, mailboxIds))]));
 }
 
 async function scanCounts(ctx: JmapContext, mailboxIds: string[]): Promise<Map<string, Counts>> {
 	const result = new Map<string, Counts>();
 	if (mailboxIds.length === 0) return result;
+	const roleKey = sql<string | null>`case
+		when ${messages.folderId} is not null then null
+		when ${messages.status} in ('sent', 'queued', 'failed') then 'sent'
+		when ${messages.status} in ('draft', 'template') then 'drafts'
+		when ${messages.status} = 'received' then 'inbox'
+		when ${messages.status} = 'archived' then 'archive'
+		when ${messages.status} = 'spam' then 'junk'
+		when ${messages.status} = 'trash' then 'trash'
+		else null end`;
+	const threadKey = sql`coalesce(${messages.threadId}, ${messages.id})`;
 	const rows = await ctx.db
 		.select({
 			mailboxId: messages.mailboxId,
-			status: messages.status,
 			folderId: messages.folderId,
+			roleKey,
 			total: count(),
 			unread: sql<number>`sum(case when not ${messages.read} and ${messages.direction} = 'inbound' then 1 else 0 end)`,
+			totalThreads: countDistinct(threadKey),
+			unreadThreads: countDistinct(sql`case when not ${messages.read} and ${messages.direction} = 'inbound' then ${threadKey} end`),
 		})
 		.from(messages)
 		.where(and(inArray(messages.mailboxId, mailboxIds), draftsVisibleTo(ctx.auth.userId)))
-		.groupBy(messages.mailboxId, messages.status, messages.folderId);
+		.groupBy(messages.mailboxId, messages.folderId, roleKey);
 
-	const add = (key: string, row: { total: number; unread: number }) => {
-		const current = result.get(key) ?? { total: 0, unread: 0 };
-		result.set(key, { total: current.total + row.total, unread: current.unread + Number(row.unread ?? 0) });
+	const add = (key: string, row: Counts) => {
+		const current = result.get(key) ?? { ...ZERO_COUNTS };
+		result.set(key, {
+			total: current.total + row.total,
+			unread: current.unread + row.unread,
+			totalThreads: current.totalThreads + row.totalThreads,
+			unreadThreads: current.unreadThreads + row.unreadThreads,
+		});
 	};
 	for (const row of rows) {
 		if (!row.mailboxId) continue;
-		add(encodeMailboxRef({ kind: "account", mailboxId: row.mailboxId }), row);
-		if (row.folderId) {
-			add(encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId: row.folderId }), row);
-			continue;
+		const counts: Counts = {
+			total: Number(row.total) || 0,
+			unread: Number(row.unread) || 0,
+			totalThreads: Number(row.totalThreads) || 0,
+			unreadThreads: Number(row.unreadThreads) || 0,
+		};
+		add(encodeMailboxRef({ kind: "account", mailboxId: row.mailboxId }), counts);
+		if (row.folderId) add(encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId: row.folderId }), counts);
+		else if (row.roleKey && (SYSTEM_ROLES as string[]).includes(row.roleKey)) {
+			add(encodeMailboxRef({ kind: "role", mailboxId: row.mailboxId, role: row.roleKey as SystemRole }), counts);
 		}
-		const role = statusRole(row.status);
-		if (role) add(encodeMailboxRef({ kind: "role", mailboxId: row.mailboxId, role }), row);
-	}
-	for (const row of await scanLabelCounts(ctx, mailboxIds)) {
-		if (row.mailboxId) add(encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId: row.labelId }), row);
 	}
 	return result;
 }
 
-/** The query binds the mailbox ids next to the draft filter, and D1 allows 100 parameters per statement. */
-const LABEL_COUNT_BATCH = 50;
-
-/** Messages per label. Mail that is also filed under the label's old folder is already counted there. */
-async function scanLabelCounts(ctx: JmapContext, mailboxIds: string[]) {
-	const rows: Array<{ mailboxId: string | null; labelId: string; total: number; unread: number }> = [];
-	try {
-		for (let offset = 0; offset < mailboxIds.length; offset += LABEL_COUNT_BATCH) {
-			rows.push(...(await ctx.db
-				.select({
-					mailboxId: messages.mailboxId,
-					labelId: messageLabels.labelId,
-					total: count(),
-					unread: sql<number>`sum(case when not ${messages.read} and ${messages.direction} = 'inbound' then 1 else 0 end)`,
-				})
-				.from(messageLabels)
-				.innerJoin(messages, eq(messages.id, messageLabels.messageId))
-				.where(and(
-					inArray(messages.mailboxId, mailboxIds.slice(offset, offset + LABEL_COUNT_BATCH)),
-					eq(messageLabels.mailboxId, messages.mailboxId),
-					notInArray(messages.status, [...LABELLESS_STATUSES]),
-					or(isNull(messages.folderId), ne(messages.folderId, messageLabels.labelId)),
-					draftsVisibleTo(ctx.auth.userId),
-				))
-				.groupBy(messages.mailboxId, messageLabels.labelId)));
-		}
-	} catch (error) {
-		if (isMissingTableError(error)) return [];
-		throw error;
-	}
-	return rows;
-}
-
-function statusRole(status: string): SystemRole | null {
-	for (const role of SYSTEM_ROLES) if (roleToStatus(role) === status) return role;
-	if (status === "queued" || status === "failed") return "sent";
-	return null;
-}
-
-function rights(mailbox: AccessibleMailbox, system: boolean) {
+function rights(mailbox: AccessibleMailbox, kind: "account" | "role" | "folder") {
 	const canWrite = mailbox.permission !== "read_only";
+	const canManage = mailbox.permission === "full_access";
 	const canSend = mailbox.permission === "send_as" || mailbox.permission === "send_on_behalf" || mailbox.permission === "full_access";
 	return {
 		mayReadItems: true,
-		mayAddItems: canWrite,
-		mayRemoveItems: canWrite,
+		mayAddItems: canWrite && kind !== "account",
+		mayRemoveItems: canManage,
 		maySetSeen: canWrite,
 		maySetKeywords: canWrite,
-		mayCreateChild: mailbox.permission === "full_access",
-		mayRename: !system && mailbox.permission === "full_access",
-		mayDelete: !system && mailbox.permission === "full_access",
+		mayCreateChild: canManage && (kind === "account" || kind === "folder"),
+		mayRename: canManage && kind === "folder",
+		mayDelete: canManage && kind === "folder",
 		maySubmit: canSend,
 	};
+}
+
+function folderJmapId(mailboxId: string, folderId: string): string {
+	return encodeMailboxRef({ kind: "folder", mailboxId, folderId });
+}
+
+function folderParentId(mailboxId: string, parentId: string | null): string {
+	return parentId ? folderJmapId(mailboxId, parentId) : encodeMailboxRef({ kind: "account", mailboxId });
 }
 
 /** Every Mailbox object visible to the account. */
@@ -131,60 +118,58 @@ export async function buildAllMailboxes(ctx: JmapContext) {
 	const ids = accessible.map((row) => row.id);
 	const [foldersByMailbox, counts] = await Promise.all([listFoldersByMailbox(ctx, ids), loadCounts(ctx, ids)]);
 	const list: Array<Record<string, unknown>> = [];
-	let sortBase = 0;
 
 	for (const mailbox of accessible) {
 		const address = `${mailbox.localPart}@${mailbox.hostname}`;
 		const accountId = encodeMailboxRef({ kind: "account", mailboxId: mailbox.id });
-		const accountCounts = counts.get(accountId) ?? { total: 0, unread: 0 };
+		const accountCounts = counts.get(accountId) ?? ZERO_COUNTS;
 		list.push({
 			id: accountId,
 			name: mailbox.displayName ? `${mailbox.displayName} <${address}>` : address,
 			parentId: null,
 			role: null,
-			sortOrder: sortBase,
+			sortOrder: 0,
 			totalEmails: accountCounts.total,
 			unreadEmails: accountCounts.unread,
-			totalThreads: accountCounts.total,
-			unreadThreads: accountCounts.unread,
-			myRights: rights(mailbox, true),
+			totalThreads: accountCounts.totalThreads,
+			unreadThreads: accountCounts.unreadThreads,
+			myRights: rights(mailbox, "account"),
 			isSubscribed: true,
 		});
 		for (const role of SYSTEM_ROLES) {
 			const id = encodeMailboxRef({ kind: "role", mailboxId: mailbox.id, role });
-			const c = counts.get(id) ?? { total: 0, unread: 0 };
+			const c = counts.get(id) ?? ZERO_COUNTS;
 			list.push({
 				id,
 				name: ROLE_NAMES[role],
 				parentId: accountId,
 				role,
-				sortOrder: sortBase + ROLE_ORDER[role],
+				sortOrder: ROLE_ORDER[role],
 				totalEmails: c.total,
-				unreadEmails: role === "inbox" ? c.unread : 0,
-				totalThreads: c.total,
-				unreadThreads: role === "inbox" ? c.unread : 0,
-				myRights: rights(mailbox, true),
+				unreadEmails: c.unread,
+				totalThreads: c.totalThreads,
+				unreadThreads: c.unreadThreads,
+				myRights: rights(mailbox, "role"),
 				isSubscribed: true,
 			});
 		}
 		for (const folder of foldersByMailbox.get(mailbox.id) ?? []) {
-			const id = encodeMailboxRef({ kind: "folder", mailboxId: mailbox.id, folderId: folder.id });
-			const c = counts.get(id) ?? { total: 0, unread: 0 };
+			const id = folderJmapId(mailbox.id, folder.id);
+			const c = counts.get(id) ?? ZERO_COUNTS;
 			list.push({
 				id,
 				name: folder.name,
-				parentId: accountId,
+				parentId: folderParentId(mailbox.id, folder.parentId),
 				role: null,
-				sortOrder: sortBase + 10,
+				sortOrder: folder.sortOrder,
 				totalEmails: c.total,
 				unreadEmails: c.unread,
-				totalThreads: c.total,
-				unreadThreads: c.unread,
-				myRights: rights(mailbox, false),
+				totalThreads: c.totalThreads,
+				unreadThreads: c.unreadThreads,
+				myRights: rights(mailbox, "folder"),
 				isSubscribed: true,
 			});
 		}
-		sortBase += 100;
 	}
 	return list;
 }
@@ -192,6 +177,7 @@ export async function buildAllMailboxes(ctx: JmapContext) {
 export const mailboxGet: JmapMethodHandler = async (ctx, args) => {
 	const all = await buildAllMailboxes(ctx);
 	const ids = args.ids as string[] | null | undefined;
+	if (ids !== undefined && ids !== null && (!Array.isArray(ids) || ids.some((id) => typeof id !== "string"))) throw invalidArguments("ids must be an array of ids or null");
 	const properties = args.properties as string[] | null | undefined;
 	const wanted = ids ? all.filter((item) => ids.includes(item.id as string)) : all;
 	const found = new Set(wanted.map((item) => item.id as string));
@@ -203,30 +189,175 @@ export const mailboxGet: JmapMethodHandler = async (ctx, args) => {
 	};
 };
 
+function compareNames(left: string, right: string): number {
+	const a = left.toLowerCase();
+	const b = right.toLowerCase();
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function validateComparators(value: unknown): Comparator[] {
+	if (value === undefined || value === null) return [{ property: "sortOrder", isAscending: true }, { property: "name", isAscending: true }];
+	if (!Array.isArray(value) || value.some((item) => !isArgumentObject(item) || typeof item.property !== "string")) {
+		throw invalidArguments("sort must be an array of comparators");
+	}
+	for (const item of value as Comparator[]) {
+		if (item.property !== "sortOrder" && item.property !== "name") throw invalidArguments(`Cannot sort mailboxes by ${item.property}`);
+	}
+	return value.length ? (value as Comparator[]) : [{ property: "sortOrder", isAscending: true }, { property: "name", isAscending: true }];
+}
+
 export const mailboxQuery: JmapMethodHandler = async (ctx, args) => {
 	const all = await buildAllMailboxes(ctx);
-	const filter = (args.filter ?? {}) as { parentId?: string | null; name?: string; role?: string | null; hasAnyRole?: boolean };
-	let rows = all;
-	if (filter.parentId !== undefined) rows = rows.filter((item) => item.parentId === filter.parentId);
-	if (filter.name) rows = rows.filter((item) => String(item.name).toLowerCase().includes(filter.name!.toLowerCase()));
-	if (filter.role !== undefined) rows = rows.filter((item) => item.role === filter.role);
-	if (filter.hasAnyRole !== undefined) rows = rows.filter((item) => (item.role !== null) === filter.hasAnyRole);
-	rows = [...rows].sort((a, b) => Number(a.sortOrder) - Number(b.sortOrder));
+	if (args.filter !== undefined && args.filter !== null && !isArgumentObject(args.filter)) throw invalidArguments("filter must be an object");
+	const filter = (args.filter ?? {}) as Record<string, unknown>;
+	for (const key of ["name", "role", "parentId", "hasAnyRole", "isSubscribed"]) {
+		if (!(key in filter)) continue;
+		const value = filter[key];
+		if (key === "name" && typeof value !== "string") throw invalidArguments("name filter must be a string");
+		if (key === "role" && value !== null && typeof value !== "string") throw invalidArguments("role filter must be a string or null");
+		if (key === "parentId" && value !== null && typeof value !== "string") throw invalidArguments("parentId filter must be an id or null");
+		if ((key === "hasAnyRole" || key === "isSubscribed") && typeof value !== "boolean") throw invalidArguments(`${key} filter must be a boolean`);
+	}
+	const matches = (item: Record<string, unknown>) => {
+		if ("parentId" in filter && item.parentId !== filter.parentId) return false;
+		if (typeof filter.name === "string" && !String(item.name).toLowerCase().includes(filter.name.toLowerCase())) return false;
+		if ("role" in filter && item.role !== filter.role) return false;
+		if (typeof filter.hasAnyRole === "boolean" && (item.role !== null) !== filter.hasAnyRole) return false;
+		if (typeof filter.isSubscribed === "boolean" && item.isSubscribed !== filter.isSubscribed) return false;
+		return true;
+	};
+
+	const compare = (a: Record<string, unknown>, b: Record<string, unknown>) => {
+		for (const item of comparators) {
+			const raw = item.property === "sortOrder" ? Number(a.sortOrder) - Number(b.sortOrder) : compareNames(String(a.name), String(b.name));
+			if (raw !== 0) return item.isAscending === false ? -raw : raw;
+		}
+		const byName = compareNames(String(a.name), String(b.name));
+		if (byName !== 0) return byName;
+		return compareNames(String(a.id), String(b.id));
+	};
+	const comparators = validateComparators(args.sort);
+
+	let rows = all.filter(matches);
+	if (args.filterAsTree) {
+		const matched = new Set(rows.map((item) => item.id as string));
+		const byId = new Map(all.map((item) => [item.id as string, item]));
+		rows = rows.filter((item) => {
+			const seen = new Set<string>();
+			let parentId = item.parentId as string | null;
+			while (parentId) {
+				if (seen.has(parentId)) return false;
+				seen.add(parentId);
+				if (!matched.has(parentId)) return false;
+				parentId = (byId.get(parentId)?.parentId as string | null) ?? null;
+			}
+			return true;
+		});
+	}
+	let ordered: Array<Record<string, unknown>>;
+	if (args.sortAsTree) {
+		const byId = new Map(all.map((item) => [item.id as string, item]));
+		const children = new Map<string | null, Array<Record<string, unknown>>>();
+		for (const item of all) {
+			const rawParent = typeof item.parentId === "string" ? item.parentId : null;
+			const parent = rawParent && byId.has(rawParent) ? rawParent : null;
+			const list = children.get(parent) ?? [];
+			list.push(item);
+			children.set(parent, list);
+		}
+		const treeOrdered: Array<Record<string, unknown>> = [];
+		const seen = new Set<string>();
+		const visit = (parent: string | null) => {
+			for (const item of [...(children.get(parent) ?? [])].sort(compare)) {
+				const id = item.id as string;
+				if (seen.has(id)) continue;
+				seen.add(id);
+				treeOrdered.push(item);
+				visit(id);
+			}
+		};
+		visit(null);
+		for (const item of [...all].sort(compare)) {
+			if (seen.has(item.id as string)) continue;
+			seen.add(item.id as string);
+			treeOrdered.push(item);
+		}
+		const order = new Map(treeOrdered.map((item, index) => [item.id as string, index]));
+		ordered = [...rows].sort((a, b) => order.get(a.id as string)! - order.get(b.id as string)!);
+	} else {
+		ordered = [...rows].sort(compare);
+	}
+
 	const position = Math.max(Number(args.position ?? 0), 0);
-	const limit = args.limit == null ? rows.length : Math.max(Number(args.limit), 0);
+	const limit = args.limit == null ? ordered.length : Math.max(Number(args.limit), 0);
 	return {
 		accountId: ctx.accountId,
 		queryState: await getMailboxState(ctx),
 		canCalculateChanges: false,
 		position,
-		ids: rows.slice(position, position + limit).map((item) => item.id),
-		total: rows.length,
+		ids: ordered.slice(position, position + limit).map((item) => item.id),
+		total: ordered.length,
 	};
 };
 
 export const mailboxChanges: JmapMethodHandler = async (ctx, args) => mailboxChangesSince(ctx, args);
 
-/** Folders can be created, renamed and removed; system mailboxes cannot. */
+function folderErrorToSet(error: unknown, parentField = true): JmapSetError {
+	if (error instanceof FolderError) {
+		if (error.code === "name_taken") return { type: "invalidProperties", properties: ["name"], description: "A folder with that name already exists" };
+		if (error.code === "name_invalid") return { type: "invalidProperties", properties: ["name"], description: error.message };
+		if (error.code === "too_many") return { type: "overQuota", description: error.message };
+		if (error.code === "too_deep" || error.code === "loop" || (error.code === "not_found" && parentField)) {
+			return { type: "invalidProperties", properties: ["parentId"], description: error.message };
+		}
+		if (error.code === "not_found") return { type: "notFound" };
+	}
+	throw error;
+}
+
+function validSortOrder(value: unknown): number | null {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0 && value < 2 ** 31 ? value : null;
+}
+
+function resolveCreationRef(ctx: JmapContext, id: string): string {
+	if (!id.startsWith("#")) return id;
+	const resolved = ctx.createdIds[id.slice(1)];
+	return resolved ?? id;
+}
+
+async function resolveParent(ctx: JmapContext, accessible: AccessibleMailbox[], value: unknown): Promise<{ mailbox: AccessibleMailbox; parentId: string | null } | { error: JmapSetError }> {
+	if (typeof value !== "string") return { error: { type: "invalidProperties", properties: ["parentId"], description: "A folder needs a parent mailbox or folder" } };
+	const id = resolveCreationRef(ctx, value);
+	if (id.startsWith("#")) return { error: { type: "invalidProperties", properties: ["parentId"], description: "Unknown parent mailbox" } };
+	const ref = decodeMailboxRef(id);
+	if (!ref) return { error: { type: "invalidProperties", properties: ["parentId"] } };
+	const mailbox = accessible.find((row) => row.id === ref.mailboxId);
+	if (!mailbox) return { error: { type: "invalidProperties", properties: ["parentId"], description: "Unknown parent mailbox" } };
+	if (mailbox.permission !== "full_access") return { error: { type: "forbidden" } };
+	if (ref.kind === "account") return { mailbox, parentId: null };
+	if (ref.kind !== "folder") return { error: { type: "invalidProperties", properties: ["parentId"], description: "Folders live under a mailbox or another folder" } };
+	const folder = await findFolder(ctx, mailbox.id, ref.folderId);
+	if (!folder) return { error: { type: "invalidProperties", properties: ["parentId"], description: "Unknown parent folder" } };
+	return { mailbox, parentId: folder.id };
+}
+
+function folderMailboxObject(mailbox: AccessibleMailbox, folder: { id: string; name: string; parentId: string | null; sortOrder: number }) {
+	return {
+		id: folderJmapId(mailbox.id, folder.id),
+		name: folder.name,
+		parentId: folderParentId(mailbox.id, folder.parentId),
+		role: null,
+		sortOrder: folder.sortOrder,
+		totalEmails: 0,
+		unreadEmails: 0,
+		totalThreads: 0,
+		unreadThreads: 0,
+		myRights: rights(mailbox, "folder"),
+		isSubscribed: true,
+	};
+}
+
+/** Folders can be created, renamed, moved, sorted and removed; system mailboxes cannot. */
 export const mailboxSet: JmapMethodHandler = async (ctx, args) => {
 	const oldState = await getMailboxState(ctx);
 	if (args.ifInState && args.ifInState !== oldState) return { type: "stateMismatch" };
@@ -238,114 +369,222 @@ export const mailboxSet: JmapMethodHandler = async (ctx, args) => {
 	const destroyed: string[] = [];
 	const notDestroyed = responseMap<unknown>();
 
-	for (const [creationId, value] of Object.entries((args.create ?? {}) as Record<string, Record<string, unknown>>)) {
-		if (!isArgumentObject(value)) {
-			notCreated[creationId] = { type: "invalidProperties" };
-			continue;
+	const pendingCreates = new Map(Object.entries((args.create ?? {}) as Record<string, Record<string, unknown>>));
+	while (pendingCreates.size > 0) {
+		let progressed = false;
+		for (const [creationId, value] of pendingCreates) {
+			if (!isArgumentObject(value)) {
+				notCreated[creationId] = { type: "invalidProperties" };
+				pendingCreates.delete(creationId);
+				progressed = true;
+				continue;
+			}
+			if (value.parentId !== undefined && typeof value.parentId === "string" && value.parentId.startsWith("#") && !Object.hasOwn(ctx.createdIds, value.parentId.slice(1))) {
+				if (pendingCreates.has(value.parentId.slice(1))) continue;
+				notCreated[creationId] = { type: "invalidProperties", properties: ["parentId"], description: "Unknown parent mailbox" };
+				pendingCreates.delete(creationId);
+				progressed = true;
+				continue;
+			}
+			pendingCreates.delete(creationId);
+			progressed = true;
+			if (value.role !== undefined && value.role !== null) {
+				notCreated[creationId] = { type: "invalidProperties", properties: ["role"] };
+				continue;
+			}
+			const name = typeof value.name === "string" ? value.name.trim() : "";
+			if (!name || name.length > 80) {
+				notCreated[creationId] = { type: "invalidProperties", properties: ["name"] };
+				continue;
+			}
+			let sortOrder: number | undefined;
+			if (value.sortOrder !== undefined) {
+				const parsed = validSortOrder(value.sortOrder);
+				if (parsed === null) {
+					notCreated[creationId] = { type: "invalidProperties", properties: ["sortOrder"] };
+					continue;
+				}
+				sortOrder = parsed;
+			}
+			const parent = await resolveParent(ctx, accessible, value.parentId);
+			if ("error" in parent) {
+				notCreated[creationId] = parent.error;
+				continue;
+			}
+			try {
+				let folder = await createFolder(ctx.db, {
+					mailboxId: parent.mailbox.id,
+					userId: parent.mailbox.userId,
+					name,
+					parentId: parent.parentId,
+				});
+				if (sortOrder !== undefined) folder = await updateFolder(ctx.db, folder.id, { sortOrder });
+				const jmapId = folderJmapId(parent.mailbox.id, folder.id);
+				ctx.createdIds[creationId] = jmapId;
+				created[creationId] = folderMailboxObject(parent.mailbox, folder);
+			} catch (error) {
+				notCreated[creationId] = folderErrorToSet(error);
+			}
 		}
-		const parent = typeof value.parentId === "string" ? decodeMailboxRef(value.parentId) : null;
-		const name = typeof value.name === "string" ? value.name.trim() : "";
-		const mailbox = parent && accessible.find((row) => row.id === parent.mailboxId);
-		if (!parent || parent.kind !== "account" || !mailbox || mailbox.permission !== "full_access") {
-			notCreated[creationId] = { type: "invalidProperties", properties: ["parentId"], description: "Folders live directly under a mailbox" };
-			continue;
+		if (!progressed) {
+			for (const [creationId] of pendingCreates) {
+				notCreated[creationId] = { type: "invalidProperties", properties: ["parentId"], description: "Unknown parent mailbox" };
+			}
+			break;
 		}
-		if (!name || name.length > 80) {
-			notCreated[creationId] = { type: "invalidProperties", properties: ["name"] };
-			continue;
-		}
-		const id = newId("fld");
-		try {
-			await ctx.db.insert(folders).values({ id, userId: mailbox.userId, mailboxId: mailbox.id, name });
-		} catch {
-			notCreated[creationId] = { type: "invalidProperties", properties: ["name"], description: "A folder with that name already exists" };
-			continue;
-		}
-		const jmapId = encodeMailboxRef({ kind: "folder", mailboxId: mailbox.id, folderId: id });
-		ctx.createdIds[creationId] = jmapId;
-		created[creationId] = { id: jmapId, role: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0, totalThreads: 0, unreadThreads: 0, isSubscribed: true };
 	}
 
-	for (const [id, patch] of Object.entries((args.update ?? {}) as Record<string, Record<string, unknown>>)) {
+	for (const [key, patch] of Object.entries((args.update ?? {}) as Record<string, Record<string, unknown>>)) {
 		if (!isArgumentObject(patch)) {
-			notUpdated[id] = { type: "invalidProperties" };
+			notUpdated[key] = { type: "invalidProperties" };
 			continue;
 		}
+		const id = resolveCreationRef(ctx, key);
 		const ref = decodeMailboxRef(id);
-		const mailbox = ref && accessible.find((row) => row.id === ref.mailboxId);
+		const mailbox = ref ? accessible.find((row) => row.id === ref.mailboxId) : undefined;
 		if (!ref || !mailbox) {
-			notUpdated[id] = { type: "notFound" };
+			notUpdated[key] = { type: "notFound" };
 			continue;
 		}
-		const keys = Object.keys(patch).filter((key) => key !== "isSubscribed" && key !== "sortOrder");
+		const keys = Object.keys(patch);
+		if (keys.some((item) => item.includes("/"))) {
+			notUpdated[key] = { type: "invalidPatch", description: "Mailbox properties are not nested" };
+			continue;
+		}
+		const systemNoop = ["isSubscribed", "role", "id", "totalEmails", "unreadEmails", "totalThreads", "unreadThreads", "myRights"];
 		if (ref.kind !== "folder") {
-			notUpdated[id] = keys.length ? { type: "forbidden", description: "System mailboxes cannot be changed" } : undefined!;
-			if (!keys.length) updated[id] = null;
+			const changes = keys.filter((item) => !systemNoop.includes(item) || (item === "role" && patch.role !== null) || (item === "id" && patch.id !== id));
+			if (changes.length) notUpdated[key] = { type: "forbidden", description: "System mailboxes cannot be changed" };
+			else updated[key] = null;
 			continue;
 		}
-		if (keys.some((key) => key !== "name")) {
-			notUpdated[id] = { type: "invalidProperties", properties: keys.filter((key) => key !== "name") };
+		const folder = await findFolder(ctx, mailbox.id, ref.folderId);
+		if (!folder) {
+			notUpdated[key] = { type: "notFound" };
 			continue;
 		}
-		// Renaming is a manage action, like create and destroy: a read-only or send-only sharee must not rename a shared folder.
-		if (keys.length && mailbox.permission !== "full_access") {
-			notUpdated[id] = { type: "forbidden" };
+		const unknown = keys.filter((item) => !["name", "parentId", "sortOrder", "isSubscribed", "role", "id", "totalEmails", "unreadEmails", "totalThreads", "unreadThreads", "myRights"].includes(item));
+		if (unknown.length) {
+			notUpdated[key] = { type: "invalidProperties", properties: unknown };
 			continue;
 		}
-		if (typeof patch.name === "string" && patch.name.trim()) {
-			await ctx.db
-				.update(folders)
-				.set({ name: patch.name.trim() })
-				.where(and(eq(folders.id, ref.folderId), eq(folders.mailboxId, mailbox.id)));
-			await ctx.db
-				.update(labels)
-				.set({ name: patch.name.trim() })
-				.where(and(eq(labels.id, ref.folderId), eq(labels.mailboxId, mailbox.id)));
+		if (patch.role !== undefined && patch.role !== null) {
+			notUpdated[key] = { type: "invalidProperties", properties: ["role"] };
+			continue;
 		}
-		updated[id] = null;
+		if (patch.id !== undefined && patch.id !== id) {
+			notUpdated[key] = { type: "invalidProperties", properties: ["id"] };
+			continue;
+		}
+		const changes: { name?: string; parentId?: string | null; sortOrder?: number } = {};
+		if (patch.name !== undefined) {
+			if (typeof patch.name !== "string" || !patch.name.trim()) {
+				notUpdated[key] = { type: "invalidProperties", properties: ["name"] };
+				continue;
+			}
+			changes.name = patch.name.trim();
+		}
+		if (patch.sortOrder !== undefined) {
+			const sortOrder = validSortOrder(patch.sortOrder);
+			if (sortOrder === null) {
+				notUpdated[key] = { type: "invalidProperties", properties: ["sortOrder"] };
+				continue;
+			}
+			changes.sortOrder = sortOrder;
+		}
+		if (patch.parentId !== undefined) {
+			if (typeof patch.parentId !== "string") {
+				notUpdated[key] = { type: "invalidProperties", properties: ["parentId"], description: "A folder lives under a mailbox or another folder" };
+				continue;
+			}
+			const parentIdValue = resolveCreationRef(ctx, patch.parentId);
+			const parentRef = typeof patch.parentId === "string" && !parentIdValue.startsWith("#") ? decodeMailboxRef(parentIdValue) : null;
+			if (!parentRef || parentRef.mailboxId !== mailbox.id) {
+				notUpdated[key] = { type: "invalidProperties", properties: ["parentId"] };
+				continue;
+			}
+			if (parentRef.kind === "account") {
+				if (mailbox.permission !== "full_access") {
+					notUpdated[key] = { type: "forbidden" };
+					continue;
+				}
+				changes.parentId = null;
+			} else if (parentRef.kind === "folder") {
+				const target = await findFolder(ctx, mailbox.id, parentRef.folderId);
+				if (!target) {
+					notUpdated[key] = { type: "invalidProperties", properties: ["parentId"], description: "Unknown parent folder" };
+					continue;
+				}
+				if (target.id === folder.id) {
+					notUpdated[key] = { type: "invalidProperties", properties: ["parentId"], description: "A folder cannot be inside itself" };
+					continue;
+				}
+				if (mailbox.permission !== "full_access") {
+					notUpdated[key] = { type: "forbidden" };
+					continue;
+				}
+				changes.parentId = target.id;
+			} else {
+				notUpdated[key] = { type: "invalidProperties", properties: ["parentId"] };
+				continue;
+			}
+		}
+		if (Object.keys(changes).length === 0) {
+			updated[key] = null;
+			continue;
+		}
+		if (mailbox.permission !== "full_access") {
+			notUpdated[key] = { type: "forbidden" };
+			continue;
+		}
+		try {
+			await updateFolder(ctx.db, folder.id, changes);
+			updated[key] = null;
+		} catch (error) {
+			notUpdated[key] = folderErrorToSet(error);
+		}
 	}
 
-	for (const id of (args.destroy ?? []) as string[]) {
+	for (const rawId of (args.destroy ?? []) as string[]) {
+		const id = resolveCreationRef(ctx, rawId);
 		const ref = decodeMailboxRef(id);
-		const mailbox = ref && accessible.find((row) => row.id === ref.mailboxId);
+		const mailbox = ref ? accessible.find((row) => row.id === ref.mailboxId) : undefined;
 		if (!ref || !mailbox) {
-			notDestroyed[id] = { type: "notFound" };
+			notDestroyed[rawId] = { type: "notFound" };
 			continue;
 		}
 		if (ref.kind !== "folder" || mailbox.permission !== "full_access") {
-			notDestroyed[id] = { type: "forbidden" };
+			notDestroyed[rawId] = { type: "forbidden" };
 			continue;
 		}
 		// The folder id comes from the client: it must belong to the mailbox the permission was checked on.
-		const [folder] = await ctx.db.select({ id: folders.id }).from(folders).where(and(eq(folders.id, ref.folderId), eq(folders.mailboxId, mailbox.id))).limit(1);
-		const [labelRow] = await ctx.db.select({ id: labels.id }).from(labels).where(and(eq(labels.id, ref.folderId), eq(labels.mailboxId, mailbox.id))).limit(1);
-		if (!folder && !labelRow) {
-			notDestroyed[id] = { type: "notFound" };
+		const folder = await findFolder(ctx, mailbox.id, ref.folderId);
+		if (!folder) {
+			notDestroyed[rawId] = { type: "notFound" };
 			continue;
 		}
-		if (folder) {
-			if (args.onDestroyRemoveEmails) {
-				await ctx.db.update(messages).set({ status: "trash", folderId: null }).where(and(eq(messages.folderId, ref.folderId), eq(messages.mailboxId, mailbox.id)));
-			} else {
-				const [inUse] = await ctx.db.select({ n: count() }).from(messages).where(and(eq(messages.folderId, ref.folderId), eq(messages.mailboxId, mailbox.id), isNull(messages.snoozedUntil)));
-				if ((inUse?.n ?? 0) > 0) {
-					notDestroyed[id] = { type: "mailboxHasEmail" };
-					continue;
-				}
-			}
-			await ctx.db.delete(folders).where(and(eq(folders.id, ref.folderId), eq(folders.mailboxId, mailbox.id)));
+		const [children] = await ctx.db
+			.select({ n: count() })
+			.from(folders)
+			.where(and(eq(folders.parentId, folder.id), eq(folders.mailboxId, mailbox.id)));
+		if (Number(children?.n ?? 0) > 0) {
+			notDestroyed[rawId] = { type: "mailboxHasChild" };
+			continue;
 		}
-		if (labelRow) {
-			if (!args.onDestroyRemoveEmails) {
-				const [labelled] = await ctx.db.select({ id: messages.id }).from(messages).where(and(eq(messages.mailboxId, mailbox.id), notInArray(messages.status, [...LABELLESS_STATUSES]), hasLabelId(ref.folderId))).limit(1);
-				if (labelled) {
-					notDestroyed[id] = { type: "mailboxHasEmail" };
-					continue;
-				}
-			}
-			await ctx.db.delete(labels).where(and(eq(labels.id, ref.folderId), eq(labels.mailboxId, mailbox.id)));
+		const [inUse] = await ctx.db
+			.select({ n: count() })
+			.from(messages)
+			.where(and(eq(messages.folderId, folder.id), eq(messages.mailboxId, mailbox.id)));
+		if (Number(inUse?.n ?? 0) > 0 && !args.onDestroyRemoveEmails) {
+			notDestroyed[rawId] = { type: "mailboxHasEmail" };
+			continue;
 		}
-		destroyed.push(id);
+		try {
+			await deleteFolder(ctx.db, folder.id, { mailTo: "trash" });
+			destroyed.push(rawId);
+		} catch (error) {
+			notDestroyed[rawId] = folderErrorToSet(error, false);
+		}
 	}
 
 	return {
@@ -366,9 +605,4 @@ export function pick(item: Record<string, unknown>, properties: string[] | null 
 	const result: Record<string, unknown> = { id: item.id };
 	for (const key of properties) if (Object.hasOwn(item, key)) result[key] = item[key];
 	return result;
-}
-
-export function ensureJmapError(error: unknown): never {
-	if (error instanceof JmapError) throw error;
-	throw error;
 }

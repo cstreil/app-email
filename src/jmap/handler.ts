@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { authenticateApiRequest, hasScope } from "@mailflare/plugin-sdk/host/lib/api/key-auth";
 import { allowAppPasswordGuess, basicPassword } from "@mailflare/plugin-sdk/host/lib/auth/app-passwords";
@@ -7,7 +8,8 @@ import { readBlob, storeUpload } from "./blobs";
 import { parsePingSeconds, tryDecodeURIComponent } from "./request-utils";
 import { processRequest, sessionState, validateRequest } from "./processor";
 import { buildSession, jmapOrigin } from "./session";
-import { getEmailState, getMailboxState } from "./state";
+import { getEmailState } from "./state";
+import { listAccessibleMailboxIdSet } from "./access";
 import type { JmapContext } from "./types";
 
 const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...corsHeaders() };
@@ -115,46 +117,171 @@ export async function handleJmapRequest(request: Request, env: CloudflareEnv): P
 	return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: JSON_HEADERS });
 }
 
+const EVENT_POLL_MS = 2_000;
+const EVENT_FULL_REFRESH_MS = 30_000;
+const EVENT_TYPES = ["Mailbox", "Email", "Thread", "Label"] as const;
+type EventType = (typeof EVENT_TYPES)[number];
+
+/** `types` from the EventSource URL: a comma list or `*`; absent means the standard types, never the custom Label. */
+function requestedEventTypes(raw: string | null): Set<EventType> {
+	const all: EventType[] = ["Mailbox", "Email", "Thread", "Label"];
+	if (raw === null || raw === "") return new Set(["Mailbox", "Email", "Thread"]);
+	if (raw.trim() === "*") return new Set(all);
+	const wanted = new Set<EventType>();
+	for (const part of raw.split(",")) {
+		const name = part.trim();
+		if ((all as string[]).includes(name)) wanted.add(name as EventType);
+	}
+	return wanted;
+}
+
+function eventChangedMap(requested: Set<EventType>, state: string) {
+	const changed: Record<string, string> = {};
+	if (requested.has("Mailbox")) changed.Mailbox = state;
+	if (requested.has("Email")) changed.Email = state;
+	if (requested.has("Thread")) changed.Thread = state;
+	if (requested.has("Label")) changed.Label = state;
+	return changed;
+}
+
 /**
- * Server-sent events. Mailflare has no per-account change log, so the stream
- * sends the current states on connect and again whenever they move, polling
- * every `ping` seconds (default 30, minimum 10) until the client leaves.
+ * The cheap state probe: the newest change-log sequence of each mailbox the
+ * account can see, in one row per mailbox read through the (mailbox_id, seq)
+ * index. This runs every EVENT_POLL_MS per connected client; the full state
+ * (including access fingerprint and promotions modes) is only recomputed when
+ * the probe moves or every EVENT_FULL_REFRESH_MS.
+ */
+async function probeChangeLog(ctx: JmapContext, mailboxIds: string[]): Promise<string> {
+	if (mailboxIds.length === 0) return "0";
+	const chunks: string[][] = [];
+	for (let offset = 0; offset < mailboxIds.length; offset += 5) chunks.push(mailboxIds.slice(offset, offset + 5));
+	const results = await Promise.all(
+		chunks.map((chunk) => ctx.db.all<{ seq: number | null }>(sql.join(chunk.map((id) => sql`SELECT (SELECT max(seq) FROM jmap_changes WHERE mailbox_id = ${id}) AS seq`), sql` UNION ALL `))),
+	);
+	return String(Math.max(0, ...results.flat().map((row) => row.seq ?? 0)));
+}
+
+/**
+ * Server-sent events (RFC 8620 §7.3). Changes become visible within about two
+ * seconds through the one-row change-log probe; `ping` sends keepalive events
+ * on their own schedule (`0` sends none) and `closeafter=state` ends the
+ * response after a state event. The Label type is only included when the
+ * client asked for it (or `types=*`). Errors close the stream cleanly.
  */
 function eventSource(ctx: JmapContext, url: URL): Response {
 	const ping = parsePingSeconds(url.searchParams.get("ping"));
 	const closeAfter = url.searchParams.get("closeafter") === "state";
+	const requested = requestedEventTypes(url.searchParams.get("types"));
 	const encoder = new TextEncoder();
-	let last = "";
 	let timer: ReturnType<typeof setTimeout> | null = null;
 	let stopped = false;
+	let mailboxIds: string[] = [];
+	let lastProbe = "";
+	let lastState = "";
+	let elapsedSinceEvent = 0;
+	let sinceFull = 0;
 
 	const stream = new ReadableStream<Uint8Array>({
 		async start(controller) {
-			const emit = async () => {
-				const tickContext = { ...ctx, memo: undefined };
-				const email = await getEmailState(tickContext);
-				const mailbox = await getMailboxState(tickContext, email);
+			const finish = () => {
 				if (stopped) return;
-				const state = `${mailbox}|${email}`;
-				if (state === last) {
-					controller.enqueue(encoder.encode(`event: ping\ndata: {"interval": ${ping}}\n\n`));
-				} else {
-					last = state;
-					const changed = { [ctx.accountId]: { Mailbox: mailbox, Email: email, Thread: email } };
-					controller.enqueue(encoder.encode(`event: state\ndata: ${JSON.stringify({ "@type": "StateChange", changed })}\n\n`));
-					if (closeAfter) {
-						stopped = true;
-						controller.close();
-					}
+				stopped = true;
+				if (timer) {
+					clearTimeout(timer);
+					timer = null;
 				}
-				if (!stopped) timer = setTimeout(() => void emit().catch(() => { stopped = true; }), ping * 1000);
+				try {
+					controller.close();
+				} catch {
+					// The client already went away.
+				}
 			};
-			await emit();
+			const enqueue = (text: string) => {
+				if (stopped) return false;
+				try {
+					controller.enqueue(encoder.encode(text));
+					return true;
+				} catch {
+					finish();
+					return false;
+				}
+			};
+			const emitState = (state: string) => {
+				const types = eventChangedMap(requested, state);
+				if (Object.keys(types).length === 0) return false;
+				const changed = { [ctx.accountId]: types };
+				const ok = enqueue(`event: state\ndata: ${JSON.stringify({ "@type": "StateChange", changed })}\n\n`);
+				if (ok) elapsedSinceEvent = 0;
+				if (closeAfter) finish();
+				return ok;
+			};
+			const schedule = () => {
+				if (stopped) return;
+				timer = setTimeout(() => {
+					void tick();
+				}, EVENT_POLL_MS);
+			};
+			const tick = async () => {
+				if (stopped) return;
+				timer = null;
+				elapsedSinceEvent += EVENT_POLL_MS;
+				sinceFull += EVENT_POLL_MS;
+				try {
+					const tickContext = { ...ctx, memo: undefined };
+					const probe = requested.size > 0 && mailboxIds.length > 0 ? await probeChangeLog(tickContext, mailboxIds) : lastProbe;
+					if (probe !== lastProbe || sinceFull >= EVENT_FULL_REFRESH_MS) {
+						lastProbe = probe;
+						sinceFull = 0;
+						mailboxIds = [...(await listAccessibleMailboxIdSet(tickContext))];
+						const state = await getEmailState(tickContext);
+						if (stopped) return;
+						if (state !== lastState) {
+							lastState = state;
+							emitState(state);
+							if (stopped) return;
+						}
+					}
+					if (!stopped && ping > 0 && elapsedSinceEvent >= ping * 1000) {
+						if (enqueue(`event: ping\ndata: {"interval": ${ping}}\n\n`)) elapsedSinceEvent = 0;
+					}
+					schedule();
+				} catch (error) {
+					console.error("JMAP event source failed", error);
+					finish();
+				}
+			};
+
+			try {
+				const tickContext = { ...ctx, memo: undefined };
+				mailboxIds = [...(await listAccessibleMailboxIdSet(tickContext))];
+				lastProbe = await probeChangeLog(tickContext, mailboxIds);
+				lastState = await getEmailState(tickContext);
+				if (stopped) return;
+				emitState(lastState);
+				if (stopped) return;
+				elapsedSinceEvent = 0;
+				sinceFull = 0;
+				schedule();
+			} catch (error) {
+				console.error("JMAP event source failed", error);
+				finish();
+			}
 		},
 		cancel() {
 			stopped = true;
-			if (timer) clearTimeout(timer);
+			if (timer) {
+				clearTimeout(timer);
+				timer = null;
+			}
 		},
 	});
-	return new Response(stream, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive", ...corsHeaders() } });
+	return new Response(stream, {
+		headers: {
+			"Content-Type": "text/event-stream",
+			"Cache-Control": "no-store",
+			Connection: "keep-alive",
+			"X-Accel-Buffering": "no",
+			...corsHeaders(),
+		},
+	});
 }

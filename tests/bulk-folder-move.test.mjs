@@ -21,10 +21,14 @@ await build({
 });
 const { canMoveToFolder } = await import(pathToFileURL(join(outDir, "entry.mjs")).href);
 
-test("a bulk folder move takes mail from the folder's own mailbox, but never drafts", () => {
-	assert.equal(canMoveToFolder({ mailboxId: "A", status: "received" }, "A"), true);
-	assert.equal(canMoveToFolder({ mailboxId: "A", status: "sent" }, "A"), true);
+test("a bulk folder move takes mail from the folder's own mailbox, but never unsent mail", () => {
+	for (const status of ["received", "sent", "archived", "spam", "trash"]) {
+		assert.equal(canMoveToFolder({ mailboxId: "A", status }, "A"), true, status);
+	}
+	for (const status of ["draft", "template", "queued", "failed"]) {
+		assert.equal(canMoveToFolder({ mailboxId: "A", status }, "A"), false, status);
+	}
+	assert.equal(canMoveToFolder({ mailboxId: "A", status: "trash", privateDraft: true }, "A"), false, "never-sent drafts stay out");
 	assert.equal(canMoveToFolder({ mailboxId: "B", status: "received" }, "A"), false);
-	assert.equal(canMoveToFolder({ mailboxId: "A", status: "draft" }, "A"), false);
 	assert.equal(canMoveToFolder({ mailboxId: null, status: "received" }, "A"), false);
 });

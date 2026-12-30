@@ -115,7 +115,9 @@ const templates = entriesFromToolSet((context) => templateTools({ env: context.e
 
 /** Assistant only: what the chat shows and proposes. */
 const assistantOnly: ToolEntry[] = [
-	...entriesFromToolSet(readTools),
+	...entriesFromToolSet(readTools, {}, {
+		list_folders: { mcp: { scope: "mcp:read", mailbox: true, readOnly: true, quiet: true, description: "List the folders of the selected mailbox with their full paths, and the ids that move_to_folder and create_inbox_rule take." } },
+	}),
 	...entriesFromToolSet(changeTools),
 	{
 		name: "get_current_email",
