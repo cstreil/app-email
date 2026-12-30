@@ -39,6 +39,7 @@ const ACTION_LABELS: Record<ReversibleMessageAction, TranslationKey> = {
 	spam: "undo.label.spam",
 	inbox: "undo.label.inbox",
 	folder: "undo.label.folder",
+	label: "undo.label.label",
 	read: "undo.label.read",
 	unread: "undo.label.unread",
 	star: "undo.label.star",

@@ -1,8 +1,9 @@
-import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import { LIKE_ESCAPE, escapeLike } from "@mailflare/plugin-sdk/host/db/sql";
 import { messages } from "@mailflare/plugin-sdk/host/db/schema";
 import { assertResolvesPublic, isPublicHttpsUrl } from "@mailflare/plugin-sdk/host/lib/security/public-url";
 import { publicFetch } from "@mailflare/plugin-sdk/host/lib/security/public-fetch";
+import { inSystemFolder } from "@mailflare/plugin-sdk/host/lib/messages/place";
 
 const ONE_CLICK_TIMEOUT_MS = 10_000;
 const WINDOW_MS = 60_000;
@@ -60,7 +61,6 @@ export function senderTrashCondition(mailboxId: string, senderAddress: string) {
 		eq(messages.direction, "inbound"),
 		or(sql`${fromAddr} = ${senderAddress}`, bracketed),
 		eq(messages.starred, false),
-		isNull(messages.folderId),
-		ne(messages.status, "trash"),
+		or(inSystemFolder("inbox"), inSystemFolder("archive"), inSystemFolder("spam")),
 	);
 }

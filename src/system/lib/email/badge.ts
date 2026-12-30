@@ -4,6 +4,7 @@ import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { messages } from "@mailflare/plugin-sdk/host/db/schema";
 import { listAccessibleMailboxIds } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 import { loadPromotionModes } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
+import { inSystemFolder } from "@mailflare/plugin-sdk/host/lib/messages/place";
 
 /** Unread mail in the inboxes the account can read. Promotions kept in their own list are left out, as in the inbox. */
 export async function unreadInboxCount(ctx: Parameters<AppBadge>[0]): Promise<number> {
@@ -16,9 +17,8 @@ export async function unreadInboxCount(ctx: Parameters<AppBadge>[0]): Promise<nu
 	const [row] = await db.select({ total: count() }).from(messages).where(and(
 		inArray(messages.mailboxId, mailboxIds),
 		eq(messages.direction, "inbound"),
-		eq(messages.status, "received"),
+		inSystemFolder("inbox"),
 		eq(messages.read, false),
-		isNull(messages.folderId),
 		or(isNull(messages.snoozedUntil), lte(messages.snoozedUntil, new Date())),
 		separate.length ? or(notInArray(messages.mailboxId, separate), isNull(messages.category), ne(messages.category, "promotions")) : undefined,
 	));

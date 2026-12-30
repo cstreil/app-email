@@ -113,7 +113,7 @@ async function postHandler(request: Request, { params }: UnsubscribeRouteParams)
 		// Move at most the previewed number of messages, not every match.
 		const ids = (await db.select({ id: messages.id }).from(messages).where(where).orderBy(messages.id).limit(TRASH_SWEEP_LIMIT)).map((row) => row.id);
 		for (let index = 0; index < ids.length; index += TRASH_UPDATE_BATCH) {
-			await db.update(messages).set({ status: "trash" }).where(inArray(messages.id, ids.slice(index, index + TRASH_UPDATE_BATCH)));
+			await db.update(messages).set({ status: "trash", folderId: null }).where(inArray(messages.id, ids.slice(index, index + TRASH_UPDATE_BATCH)));
 		}
 		trashedCount = ids.length;
 	}

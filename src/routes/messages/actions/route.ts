@@ -35,6 +35,8 @@ async function postHandler(request: Request) {
 			messageIds: payload.messageIds,
 			folderId: payload.folderId,
 			snoozedUntil: payload.snoozedUntil,
+			add: payload.add,
+			remove: payload.remove,
 		}));
 	} catch (error) {
 		if (error instanceof MessageActionError) {

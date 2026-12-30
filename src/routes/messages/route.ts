@@ -22,6 +22,7 @@ import { decorateMessageList } from "@mailflare/plugin-sdk/host/lib/plugins/host
 import { summarizeNotesForRows } from "@mailflare/plugin-sdk/host/lib/notes/service";
 import { hasLabelId, inLabelView } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
 import { labelsForRows } from "@mailflare/plugin-sdk/host/lib/labels/service";
+import { inFolder, inSystemFolder, isInSystemFolder } from "@mailflare/plugin-sdk/host/lib/messages/place";
 import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 import { parseLimit, parseOffset } from "@mailflare/plugin-sdk/host/lib/api/query-params";
 import { draftsVisibleTo } from "@mailflare/plugin-sdk/host/lib/email/draft-access";
@@ -86,7 +87,7 @@ async function getHandler(request: Request) {
 		conditions.push(eq(messages.direction, direction));
 	}
 	if (folderId) {
-		conditions.push(eq(messages.folderId, folderId));
+		conditions.push(inFolder(folderId));
 	}
 	if (labelId) {
 		conditions.push(hasLabelId(labelId));
@@ -100,7 +101,7 @@ async function getHandler(request: Request) {
 		conditions.push(ne(messages.status, "template"));
 	}
 	if (status === "received" && !folderId) {
-		conditions.push(isNull(messages.folderId));
+		conditions.push(inSystemFolder("inbox"));
 		conditions.push(or(isNull(messages.snoozedUntil), lte(messages.snoozedUntil, new Date()))!);
 		// Promotions is its own view, only for mailboxes that turned it on; the Inbox hides what `separate` mailboxes moved there.
 		const hidden = await categoryScopeCondition(db, mailboxId ? [mailboxId] : accessibleMailboxIds, category ? "promotions" : "inbox");
@@ -121,8 +122,7 @@ async function getHandler(request: Request) {
 		conditions.push(eq(messages.starred, true));
 	}
 	if (snoozed === "true") {
-		conditions.push(eq(messages.status, "received"));
-		conditions.push(isNull(messages.folderId));
+		conditions.push(inSystemFolder("inbox"));
 		conditions.push(gt(messages.snoozedUntil, new Date()));
 	}
 	if (scheduled === "true") {
@@ -184,7 +184,7 @@ async function getHandler(request: Request) {
 		const [pageRows, members] = await Promise.all([
 			selectInBatches(page.ids, (batch) => db.select(messageListColumns).from(messages).where(and(where, inArray(messages.id, batch)))),
 			selectInBatches(page.ids, (batch) => db
-				.select({ id: messages.id, key: threadKey, read: messages.read, direction: messages.direction, status: messages.status })
+				.select({ id: messages.id, key: threadKey, read: messages.read, direction: messages.direction, status: messages.status, folderId: messages.folderId })
 				.from(messages)
 				.where(and(memberWhere, inArray(threadKey, db.select({ key: threadKey }).from(messages).where(and(where, inArray(messages.id, batch))))))),
 		]);
@@ -202,7 +202,7 @@ async function getHandler(request: Request) {
 				const inbound = threadInboundIds.get(member.key) ?? [];
 				inbound.push(member.id);
 				threadInboundIds.set(member.key, inbound);
-				if (member.status === "received") threadsInInbox.add(member.key);
+				if (isInSystemFolder(member, "inbox")) threadsInInbox.add(member.key);
 			}
 		}
 	} else {
@@ -252,7 +252,7 @@ async function getHandler(request: Request) {
 				.where(and(inArray(outboundJobs.messageId, batch), eq(outboundJobs.status, "queued"), isNotNull(outboundJobs.scheduledAt))))
 			: [],
 		decorateMessageList(env, { userId: user.id, messages: rows.map((row) => ({ id: row.id, direction: row.direction })) }),
-		labelsForRows(db, rows),
+		labelsForRows(db, rows.map((row) => ({ ...row, threadMessageIds: threadMessageIds.get(row.threadId ?? row.id) }))),
 		// Optional: a database without the notes migration has no notes to show.
 		summarizeNotesForRows(db, rows).catch((error) => {
 			if (isMissingTableError(error)) return new Map<string, { count: number; preview: string }>();
@@ -327,7 +327,7 @@ async function getHandler(request: Request) {
 			...(labelFacts ? (groupByThread
 				? { inboundMessageIds: threadInboundIds.get(rowKey) ?? [], inInbox: threadsInInbox.has(rowKey) }
 				: message.direction === "inbound"
-					? { inboundMessageIds: [message.id], inInbox: message.status === "received" }
+					? { inboundMessageIds: [message.id], inInbox: isInSystemFolder(message, "inbox") }
 					: { inboundMessageIds: [], inInbox: false }
 			) : {}),
 		};

@@ -561,3 +561,54 @@ ALTER TABLE `mailboxes` ADD `auto_reply_end_at` bigint;
 ALTER TABLE `mailboxes` ADD `auto_reply_activated_at` bigint;
 --> statement-breakpoint
 CREATE INDEX `messages_starred_idx` ON `messages` (`mailbox_id`,`starred`,`created_at`,`id`);
+--> statement-breakpoint
+-- Real folders and message labels. See implementations/FOLDERS.md and the SQLite twin 0126.
+ALTER TABLE `folders` ADD `parent_id` varchar(191);
+--> statement-breakpoint
+ALTER TABLE `folders` ADD CONSTRAINT `folders_parent_id_folders_id_fk` FOREIGN KEY (`parent_id`) REFERENCES `folders`(`id`) ON DELETE cascade ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE `folders` ADD `sort_order` bigint NOT NULL DEFAULT 0;
+--> statement-breakpoint
+DROP INDEX `folders_mailbox_name_idx` ON `folders`;
+--> statement-breakpoint
+CREATE INDEX `folders_parent_idx` ON `folders` (`parent_id`);
+--> statement-breakpoint
+CREATE TABLE `labels` (
+	`id` varchar(191) NOT NULL,
+	`user_id` varchar(191) NOT NULL,
+	`mailbox_id` varchar(191) NOT NULL,
+	`name` longtext NOT NULL,
+	`color` longtext NOT NULL DEFAULT ('#2563eb'),
+	`keyword` varchar(191) NOT NULL,
+	`sort_order` bigint NOT NULL DEFAULT 0,
+	`created_at` bigint NOT NULL,
+	CONSTRAINT `labels_id` PRIMARY KEY(`id`)
+);
+--> statement-breakpoint
+ALTER TABLE `labels` ADD CONSTRAINT `labels_user_id_users_id_fk` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE cascade ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE `labels` ADD CONSTRAINT `labels_mailbox_id_mailboxes_id_fk` FOREIGN KEY (`mailbox_id`) REFERENCES `mailboxes`(`id`) ON DELETE cascade ON UPDATE no action;
+--> statement-breakpoint
+CREATE UNIQUE INDEX `labels_mailbox_keyword_idx` ON `labels` (`mailbox_id`,`keyword`);
+--> statement-breakpoint
+CREATE INDEX `labels_user_idx` ON `labels` (`user_id`);
+--> statement-breakpoint
+CREATE INDEX `labels_mailbox_idx` ON `labels` (`mailbox_id`);
+--> statement-breakpoint
+CREATE TABLE `message_labels` (
+	`label_id` varchar(191) NOT NULL,
+	`message_id` varchar(191) NOT NULL,
+	`mailbox_id` varchar(191) NOT NULL,
+	`created_at` bigint NOT NULL,
+	CONSTRAINT `message_labels_pk` PRIMARY KEY(`label_id`,`message_id`)
+);
+--> statement-breakpoint
+ALTER TABLE `message_labels` ADD CONSTRAINT `message_labels_label_id_labels_id_fk` FOREIGN KEY (`label_id`) REFERENCES `labels`(`id`) ON DELETE cascade ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE `message_labels` ADD CONSTRAINT `message_labels_message_id_messages_id_fk` FOREIGN KEY (`message_id`) REFERENCES `messages`(`id`) ON DELETE cascade ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE `message_labels` ADD CONSTRAINT `message_labels_mailbox_id_mailboxes_id_fk` FOREIGN KEY (`mailbox_id`) REFERENCES `mailboxes`(`id`) ON DELETE cascade ON UPDATE no action;
+--> statement-breakpoint
+CREATE INDEX `message_labels_message_idx` ON `message_labels` (`message_id`);
+--> statement-breakpoint
+CREATE INDEX `message_labels_mailbox_idx` ON `message_labels` (`mailbox_id`);

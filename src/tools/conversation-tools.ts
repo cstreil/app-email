@@ -2,7 +2,7 @@ import type { ToolEntry } from "@mailflare/plugin-sdk";
 import { asc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
-import { folders, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { labels, messages } from "@mailflare/plugin-sdk/host/db/schema";
 import { cancelScheduledSend, getScheduledTime } from "@mailflare/plugin-sdk/host/lib/email/scheduled";
 import { listConversationLabels, setConversationLabel } from "@mailflare/plugin-sdk/host/lib/labels/service";
 import { getMailboxAccessLevel } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
@@ -116,7 +116,7 @@ export const conversationTools: ToolEntry[] = [
 			const db = getDb(context.env);
 			const access = await getMailboxAccessLevel(db, context.user, context.mailboxId);
 			if (!access?.canRead) throw new ToolFailure("Permission denied");
-			return { labels: await db.select({ id: folders.id, name: folders.name, color: folders.color }).from(folders).where(eq(folders.mailboxId, context.mailboxId)).orderBy(asc(folders.name)) };
+			return { labels: await db.select({ id: labels.id, name: labels.name, color: labels.color, keyword: labels.keyword }).from(labels).where(eq(labels.mailboxId, context.mailboxId)).orderBy(asc(labels.sortOrder), asc(labels.name)) };
 		},
 	},
 	{

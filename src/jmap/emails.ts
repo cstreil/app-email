@@ -1,7 +1,7 @@
 import { isArgumentObject, responseMap, unescapeJsonPointer, validateEmailQueryArguments } from "./request-utils";
 import { and, asc, count, countDistinct, desc, eq, inArray, sql } from "drizzle-orm";
 import { emailChangesSince, threadChangesSince } from "./changes";
-import { folders, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { folders, labels, messages } from "@mailflare/plugin-sdk/host/db/schema";
 import { DRAFT_FILTER_PARAMS, draftsVisibleTo, isOthersDraft, logMessageHidden, privateDraftForStatus } from "@mailflare/plugin-sdk/host/lib/email/draft-access";
 import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { buildSnippet, parseRawMime } from "@mailflare/plugin-sdk/host/lib/email/parse";
@@ -15,7 +15,7 @@ import { labelsForRows, setConversationLabel } from "@mailflare/plugin-sdk/host/
 import { conversationForUser } from "@mailflare/plugin-sdk/host/lib/notes/service";
 import { LIMITS, KEYWORD_FLAGGED, KEYWORD_SEEN } from "./constants";
 import { JmapError, invalidArguments } from "./errors";
-import { decodeBlobId, roleToStatus } from "./ids";
+import { decodeBlobId, encodeMailboxRef, roleToStatus } from "./ids";
 import { resolveMailboxPatch } from "./mailbox-patch";
 import { resolveReplyDraftThread } from "./draft-thread-utils";
 import { buildEmailObject, loadAttachmentsByMessage, resolveHeaderProperty } from "./email-objects";
@@ -471,19 +471,30 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 			notUpdated[id] = { type: "forbidden", description: "Moving mail needs full access to the mailbox" };
 			continue;
 		}
+		let folderTargetId: string | null = null;
+		let realFolderIds = new Set<string>();
+		let labelIdsForMailbox = new Set<string>();
 		if (change?.add.length) {
-			// A folder id in a mailboxIds patch is client input: it must be a folder of the message's own mailbox.
-			const known = await ctx.db.select({ id: folders.id }).from(folders).where(eq(folders.mailboxId, row.mailboxId));
-			if (!change.add.every((labelId) => known.some((folder) => folder.id === labelId))) {
+			// A folder id in a mailboxIds patch is client input: it must be a folder or label of the message's own mailbox.
+			const knownFolders = await ctx.db.select({ id: folders.id }).from(folders).where(eq(folders.mailboxId, row.mailboxId));
+			const knownLabels = await ctx.db.select({ id: labels.id }).from(labels).where(eq(labels.mailboxId, row.mailboxId));
+			realFolderIds = new Set(knownFolders.map((folder) => folder.id));
+			labelIdsForMailbox = new Set(knownLabels.map((label) => label.id));
+			if (!change.add.every((labelId) => realFolderIds.has(labelId) || labelIdsForMailbox.has(labelId))) {
 				notUpdated[id] = { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown folder" };
 				continue;
 			}
+			folderTargetId = change.add.find((labelId) => realFolderIds.has(labelId) && !labelIdsForMailbox.has(labelId)) ?? null;
 		}
 		const flags = keywordsFromPatch(patch);
 		const set: Partial<MessageRow> = {};
 		if (flags.read !== undefined) set.read = flags.read;
 		if (flags.starred !== undefined) set.starred = flags.starred;
-		if (change?.role) {
+		if (folderTargetId) {
+			const status = row.direction === "outbound" ? "sent" : "received";
+			// A folder move is not a send: a private draft stays private wherever it is filed.
+			Object.assign(set, { status, folderId: folderTargetId });
+		} else if (change?.role) {
 			const status = roleToStatus(change.role);
 			Object.assign(set, { status, folderId: null }, privateDraftForStatus(status));
 		}
@@ -493,11 +504,24 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 		if (change && change.add.length + change.remove.length > 0) {
 			const conversation = await conversationForUser(ctx.db, ctx.auth.user, id);
 			if (conversation) {
-				for (const labelId of change.add) await setConversationLabel(ctx.db, conversation, labelId, true);
+				for (const labelId of change.add) {
+					if (labelId === folderTargetId) continue;
+					await setConversationLabel(ctx.db, conversation, labelId, true);
+				}
 				for (const labelId of change.remove) await setConversationLabel(ctx.db, conversation, labelId, false);
 			}
 		}
-		updated[id] = change?.actual ? { mailboxIds: change.actual } : null;
+		if (folderTargetId) {
+			const previousLabels = labelIds.get(id) ?? [];
+			const after = new Set(previousLabels);
+			for (const labelId of change!.remove) after.delete(labelId);
+			for (const labelId of change!.add) if (labelIdsForMailbox.has(labelId)) after.add(labelId);
+			const actual: Record<string, boolean> = { [encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId: folderTargetId })]: true };
+			for (const labelId of after) actual[encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId: labelId })] = true;
+			updated[id] = { mailboxIds: actual };
+		} else {
+			updated[id] = change?.actual ? { mailboxIds: change.actual } : null;
+		}
 	}
 
 	// JMAP destroy is permanent; Mailflare keeps a trash, so destroy moves there

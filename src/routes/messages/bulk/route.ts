@@ -160,8 +160,22 @@ async function postHandler(request: Request) {
 		return NextResponse.json({ ok: true });
 	}
 
-	for (let index = 0; index < allowedMessageIds.length; index += MESSAGE_ID_CHUNK) {
-		await db.update(messages).set(values).where(inArray(messages.id, allowedMessageIds.slice(index, index + MESSAGE_ID_CHUNK)));
+	if (payload.action === "folder" && folderId) {
+		// Moving into a folder keeps sent mail in Sent: the status follows the message's direction.
+		for (const direction of ["inbound", "outbound"] as const) {
+			const ids = selectedMessages
+				.filter((message) => allowedIds.has(message.id) && message.direction === direction)
+				.map((message) => message.id);
+			if (ids.length === 0) continue;
+			const statusForFolder = direction === "outbound" ? "sent" : "received";
+			for (let index = 0; index < ids.length; index += MESSAGE_ID_CHUNK) {
+				await db.update(messages).set({ ...values, status: statusForFolder, folderId }).where(inArray(messages.id, ids.slice(index, index + MESSAGE_ID_CHUNK)));
+			}
+		}
+	} else {
+		for (let index = 0; index < allowedMessageIds.length; index += MESSAGE_ID_CHUNK) {
+			await db.update(messages).set(values).where(inArray(messages.id, allowedMessageIds.slice(index, index + MESSAGE_ID_CHUNK)));
+		}
 	}
 	await createAuditLogs(env, allowedMessageIds.map((messageId) => ({
 		actorUserId: user.id,

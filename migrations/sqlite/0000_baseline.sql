@@ -22,7 +22,7 @@ CREATE TABLE `folders` (
 	`user_id` text NOT NULL,
 	`mailbox_id` text NOT NULL,
 	`name` text NOT NULL,
-	`created_at` integer NOT NULL, `color` text DEFAULT '#2563eb' NOT NULL,
+	`created_at` integer NOT NULL, `color` text DEFAULT '#2563eb' NOT NULL, `parent_id` text REFERENCES `folders`(`id`) ON DELETE cascade, `sort_order` integer DEFAULT 0 NOT NULL,
 	FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON UPDATE no action ON DELETE cascade,
 	FOREIGN KEY (`mailbox_id`) REFERENCES `mailboxes`(`id`) ON UPDATE no action ON DELETE cascade
 )
@@ -117,6 +117,19 @@ CREATE TABLE `jmap_query_cache` (
 	`created_at` integer NOT NULL
 )
 --> statement-breakpoint
+CREATE TABLE `labels` (
+	`id` text PRIMARY KEY NOT NULL,
+	`user_id` text NOT NULL,
+	`mailbox_id` text NOT NULL,
+	`name` text NOT NULL,
+	`color` text DEFAULT '#2563eb' NOT NULL,
+	`keyword` text NOT NULL,
+	`sort_order` integer DEFAULT 0 NOT NULL,
+	`created_at` integer NOT NULL,
+	FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON UPDATE no action ON DELETE cascade,
+	FOREIGN KEY (`mailbox_id`) REFERENCES `mailboxes`(`id`) ON UPDATE no action ON DELETE cascade
+)
+--> statement-breakpoint
 CREATE TABLE `mailbox_access` (
 	`id` text PRIMARY KEY NOT NULL,
 	`mailbox_id` text NOT NULL,
@@ -176,6 +189,17 @@ CREATE TABLE `message_attachments` (
 	`r2_key` text NOT NULL,
 	`created_at` integer NOT NULL, `trashed_at` integer,
 	FOREIGN KEY (`message_id`) REFERENCES `messages`(`id`) ON UPDATE no action ON DELETE cascade
+)
+--> statement-breakpoint
+CREATE TABLE `message_labels` (
+	`label_id` text NOT NULL,
+	`message_id` text NOT NULL,
+	`mailbox_id` text NOT NULL,
+	`created_at` integer NOT NULL,
+	PRIMARY KEY(`label_id`, `message_id`),
+	FOREIGN KEY (`label_id`) REFERENCES `labels`(`id`) ON UPDATE no action ON DELETE cascade,
+	FOREIGN KEY (`message_id`) REFERENCES `messages`(`id`) ON UPDATE no action ON DELETE cascade,
+	FOREIGN KEY (`mailbox_id`) REFERENCES `mailboxes`(`id`) ON UPDATE no action ON DELETE cascade
 )
 --> statement-breakpoint
 CREATE TABLE `outbound_jobs` (
@@ -246,8 +270,6 @@ CREATE UNIQUE INDEX `mailboxes_address_idx` ON `mailboxes` (`domain_id`,`local_p
 CREATE INDEX `messages_user_created_idx` ON `messages` (`user_id`,`created_at`)
 --> statement-breakpoint
 CREATE INDEX `messages_mailbox_idx` ON `messages` (`mailbox_id`)
---> statement-breakpoint
-CREATE UNIQUE INDEX `folders_mailbox_name_idx` ON `folders` (`mailbox_id`,`name`)
 --> statement-breakpoint
 CREATE INDEX `folders_user_idx` ON `folders` (`user_id`)
 --> statement-breakpoint
@@ -350,6 +372,18 @@ CREATE INDEX `conversation_labels_mailbox_thread_idx` ON `conversation_labels` (
 CREATE INDEX `messages_starred_idx` ON `messages` (`mailbox_id`,`starred`,`created_at` DESC,`id` DESC)
 --> statement-breakpoint
 CREATE INDEX `messages_thread_idx` ON `messages` (`mailbox_id`,`thread_id`,`id`)
+--> statement-breakpoint
+CREATE INDEX `folders_parent_idx` ON `folders` (`parent_id`)
+--> statement-breakpoint
+CREATE UNIQUE INDEX `labels_mailbox_keyword_idx` ON `labels` (`mailbox_id`,`keyword`)
+--> statement-breakpoint
+CREATE INDEX `labels_user_idx` ON `labels` (`user_id`)
+--> statement-breakpoint
+CREATE INDEX `labels_mailbox_idx` ON `labels` (`mailbox_id`)
+--> statement-breakpoint
+CREATE INDEX `message_labels_message_idx` ON `message_labels` (`message_id`)
+--> statement-breakpoint
+CREATE INDEX `message_labels_mailbox_idx` ON `message_labels` (`mailbox_id`)
 --> statement-breakpoint
 CREATE TRIGGER `messages_fts_ai` AFTER INSERT ON `messages` BEGIN
 	INSERT INTO `messages_fts`(`rowid`, `subject`, `from_addr`, `to_addr`, `cc_addr`, `text_body`, `html_body`)

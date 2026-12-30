@@ -23,7 +23,7 @@ import { inboundAttachmentLimitReason } from "@mailflare/plugin-sdk/host/lib/ema
 import { inboundMessageId } from "@mailflare/plugin-sdk/host/lib/email/inbound-id";
 import { extractUnsubscribeLinkFromBody, extractUnsubscribeUrlFromRaw } from "@mailflare/plugin-sdk/host/lib/email/unsubscribe";
 import { resolveThreadId } from "@mailflare/plugin-sdk/host/lib/email/threading";
-import { applyFolderLabel } from "@mailflare/plugin-sdk/host/lib/labels/service";
+import { setMessageLabels } from "@mailflare/plugin-sdk/host/lib/labels/service";
 import { normalizeMessageId } from "@mailflare/plugin-sdk/host/lib/email/thread-lookup";
 import { analyzeSpam, observeSpamSender } from "@mailflare/plugin-sdk/host/lib/spam/service";
 import { getMailboxNotificationUserIds, notifyUsersOfNewMessage } from "@mailflare/plugin-sdk/host/lib/realtime/utils";
@@ -163,9 +163,11 @@ export async function processInboundMessage(
 	const status = destination.status === "received" && spamAnalysis?.verdict === "spam"
 		? "spam"
 		: destination.status;
-	// A routing rule that names a folder applies that label. The message stays in the inbox.
-	const filedLabelId = status === "spam" || status === "trash" ? null : destination.folderId;
-	const folderId = null;
+	// A rule can file the message into a real folder and/or add a label. A mailbox rule that only
+	// adds a label leaves the message in the inbox.
+	const blockedBySpamOrTrash = status === "spam" || status === "trash";
+	const folderId = blockedBySpamOrTrash ? null : destination.folderId ?? null;
+	const ruleLabelId = blockedBySpamOrTrash ? null : destination.labelId ?? null;
 	// A contact the database cannot hold (e.g. an over-long address) must not lose the mail.
 	const contact = await upsertContactFromAddress(env, {
 		userId: decision.mailbox.userId,
@@ -234,8 +236,14 @@ export async function processInboundMessage(
 			spamAnalyzedAt: spamAnalysis ? new Date() : null,
 			spamAnalysisError,
 		}).onConflictDoNothing().returning({ id: messages.id });
-		if (filedLabelId) await applyFolderLabel(db, decision.mailbox.mailboxId, threadId || messageId, filedLabelId);
 		if (!inserted.length) return;
+		if (ruleLabelId) {
+			try {
+				await setMessageLabels(db, [messageId], { add: [ruleLabelId], remove: [] });
+			} catch (error) {
+				if (!isMissingTableError(error)) throw error;
+			}
+		}
 		await storeMessageAttachments(env, messageId, parsed.attachments);
 		if (status !== "spam" && status !== "trash") {
 			try {

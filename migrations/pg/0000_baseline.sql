@@ -578,3 +578,53 @@ CREATE INDEX "messages_starred_idx" ON "messages" USING btree ("mailbox_id","sta
 DROP INDEX IF EXISTS "messages_thread_idx";
 --> statement-breakpoint
 CREATE INDEX "messages_thread_idx" ON "messages" USING btree ("mailbox_id","thread_id","id");
+--> statement-breakpoint
+-- Real folders and message labels. See implementations/FOLDERS.md and the SQLite twin 0126.
+ALTER TABLE "folders" ADD COLUMN "parent_id" text;
+--> statement-breakpoint
+ALTER TABLE "folders" ADD CONSTRAINT "folders_parent_id_folders_id_fk" FOREIGN KEY ("parent_id") REFERENCES "public"."folders"("id") ON DELETE cascade ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE "folders" ADD COLUMN "sort_order" bigint DEFAULT 0 NOT NULL;
+--> statement-breakpoint
+DROP INDEX "folders_mailbox_name_idx";
+--> statement-breakpoint
+CREATE INDEX "folders_parent_idx" ON "folders" USING btree ("parent_id");
+--> statement-breakpoint
+CREATE TABLE "labels" (
+	"id" text PRIMARY KEY NOT NULL,
+	"user_id" text NOT NULL,
+	"mailbox_id" text NOT NULL,
+	"name" text NOT NULL,
+	"color" text DEFAULT '#2563eb' NOT NULL,
+	"keyword" text NOT NULL,
+	"sort_order" bigint DEFAULT 0 NOT NULL,
+	"created_at" bigint NOT NULL
+);
+--> statement-breakpoint
+ALTER TABLE "labels" ADD CONSTRAINT "labels_user_id_users_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE "labels" ADD CONSTRAINT "labels_mailbox_id_mailboxes_id_fk" FOREIGN KEY ("mailbox_id") REFERENCES "public"."mailboxes"("id") ON DELETE cascade ON UPDATE no action;
+--> statement-breakpoint
+CREATE UNIQUE INDEX "labels_mailbox_keyword_idx" ON "labels" USING btree ("mailbox_id","keyword");
+--> statement-breakpoint
+CREATE INDEX "labels_user_idx" ON "labels" USING btree ("user_id");
+--> statement-breakpoint
+CREATE INDEX "labels_mailbox_idx" ON "labels" USING btree ("mailbox_id");
+--> statement-breakpoint
+CREATE TABLE "message_labels" (
+	"label_id" text NOT NULL,
+	"message_id" text NOT NULL,
+	"mailbox_id" text NOT NULL,
+	"created_at" bigint NOT NULL,
+	CONSTRAINT "message_labels_pk" PRIMARY KEY("label_id","message_id")
+);
+--> statement-breakpoint
+ALTER TABLE "message_labels" ADD CONSTRAINT "message_labels_label_id_labels_id_fk" FOREIGN KEY ("label_id") REFERENCES "public"."labels"("id") ON DELETE cascade ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE "message_labels" ADD CONSTRAINT "message_labels_message_id_messages_id_fk" FOREIGN KEY ("message_id") REFERENCES "public"."messages"("id") ON DELETE cascade ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE "message_labels" ADD CONSTRAINT "message_labels_mailbox_id_mailboxes_id_fk" FOREIGN KEY ("mailbox_id") REFERENCES "public"."mailboxes"("id") ON DELETE cascade ON UPDATE no action;
+--> statement-breakpoint
+CREATE INDEX "message_labels_message_idx" ON "message_labels" USING btree ("message_id");
+--> statement-breakpoint
+CREATE INDEX "message_labels_mailbox_idx" ON "message_labels" USING btree ("mailbox_id");

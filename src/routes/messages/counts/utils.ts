@@ -1,16 +1,18 @@
 import type { MessageCounts, MessageFolder } from "@mailflare/plugin-sdk/host/hooks/types";
 import type { PromotionMode } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
 import type { CountableFolder, MessageCountRow } from "./types";
+import { placeOf } from "@mailflare/plugin-sdk/host/lib/messages/place";
 
 export function getMessageFolder(row: MessageCountRow): CountableFolder {
-	if (row.snoozedUntil && row.snoozedUntil > new Date()) return "snoozed";
-	if (row.status === "trash") return "trash";
-	if (row.status === "spam") return "spam";
-	if (row.status === "archived") return "archived";
-	if (row.direction === "inbound" && row.status === "received" && !row.folderId) return "inbox";
-	if (row.direction === "outbound" && row.status === "sent") return "sent";
-	if (row.direction === "outbound" && row.status === "draft") return "drafts";
-	return null;
+	const place = placeOf(row);
+	if (place.kind === "folder") return null;
+	if (place.folder === "inbox") {
+		if (row.snoozedUntil && row.snoozedUntil > new Date()) return "snoozed";
+		return "inbox";
+	}
+	if (place.folder === "sent") return row.status === "sent" && row.direction === "outbound" ? "sent" : null;
+	if (place.folder === "drafts") return row.status === "draft" && row.direction === "outbound" ? "drafts" : null;
+	return place.folder === "archive" ? "archived" : place.folder;
 }
 
 export function createEmptyFolderCounts(): MessageCounts["folders"] {

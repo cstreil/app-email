@@ -9,7 +9,7 @@ const { app, newDatabase } = await loadApp("jmap-labels", `
 	export { mailboxGet, mailboxSet } from "./extensions/plugin-app-email/src/jmap/mailboxes.ts";
 	export { resetStateCache } from "./extensions/plugin-app-email/src/jmap/state-cache.ts";
 `);
-const migration = readFileSync(new URL("../migrations/sqlite/0002_jmap_labels.sql", import.meta.url), "utf8").split("--> statement-breakpoint");
+const migration = readFileSync(new URL("../migrations/sqlite/0003_jmap_message_labels.sql", import.meta.url), "utf8").split("--> statement-breakpoint");
 
 const INBOX = "mb-team~inbox";
 const ARCHIVE = "mb-team~archive";
@@ -20,14 +20,14 @@ const URGENT = "mb-team~f~urgent";
 
 /** Conversation t1 (a1, a2 received, a3 sent) and a lone message b1. */
 const mail = `
-	INSERT INTO folders (id, user_id, mailbox_id, name, created_at) VALUES ('orders', 'admin', 'mb-team', 'Orders', 1), ('urgent', 'admin', 'mb-team', 'Urgent', 1);
+	INSERT INTO labels (id, user_id, mailbox_id, name, color, keyword, sort_order, created_at) VALUES ('orders', 'admin', 'mb-team', 'Orders', '#2563eb', 'orders', 0, 1), ('urgent', 'admin', 'mb-team', 'Urgent', '#dc2626', 'urgent', 1, 1);
 	INSERT INTO messages (id, user_id, mailbox_id, direction, from_addr, to_addr, subject, status, thread_id, created_at) VALUES
 		('a1', 'admin', 'mb-team', 'inbound', 'x@example.net', 'team@example.com', 'One', 'received', 't1', 2),
 		('a2', 'admin', 'mb-team', 'inbound', 'x@example.net', 'team@example.com', 'Two', 'received', 't1', 3),
 		('a3', 'admin', 'mb-team', 'outbound', 'team@example.com', 'x@example.net', 'Three', 'sent', 't1', 4),
 		('b1', 'admin', 'mb-team', 'inbound', 'y@example.net', 'team@example.com', 'Other', 'received', NULL, 5);
 `;
-const label = (folder, threadKey) => `INSERT INTO conversation_labels (id, folder_id, mailbox_id, thread_key, created_at) VALUES ('l-${folder}-${threadKey}', '${folder}', 'mb-team', '${threadKey}', 1);`;
+const label = (folder, threadKey) => `INSERT OR IGNORE INTO message_labels (label_id, message_id, mailbox_id, created_at) SELECT '${folder}', id, 'mb-team', 1 FROM messages WHERE mailbox_id = 'mb-team' AND (thread_id = '${threadKey}' OR id = '${threadKey}');`;
 
 async function setup(t, { extra = "", permission = "full_access", before = "" } = {}) {
 	const { env, db, sqlite } = await newDatabase(t, sharedMailboxSeed(permission) + mail + before);
@@ -146,12 +146,12 @@ test("one request may update several messages of a conversation without undoing 
 });
 
 test("invalid sets are refused and change nothing", async (t) => {
-	const { sqlite, update } = await setup(t, { extra: "INSERT INTO folders (id, user_id, mailbox_id, name, created_at) VALUES ('theirs', 'admin', 'mb-admin', 'Theirs', 1);" });
+	const { sqlite, update } = await setup(t, { extra: "INSERT INTO labels (id, user_id, mailbox_id, name, color, keyword, sort_order, created_at) VALUES ('theirs', 'admin', 'mb-admin', 'Theirs', '#2563eb', 'theirs', 0, 1);" });
 	for (const mailboxIds of [{}, { [INBOX]: true, [ARCHIVE]: true }, { "mb-team": true }, { [ARCHIVE]: true, "mb-team~f~nope": true }, { [ARCHIVE]: true, "mb-team~f~theirs": true }, { [INBOX]: true, "mb-admin~f~theirs": true }, { [SENT]: true }]) {
 		assert.equal((await update("b1", { mailboxIds })).notUpdated.b1?.type, "invalidProperties", JSON.stringify(mailboxIds));
 	}
 	assert.equal(sqlite.prepare("SELECT status FROM messages WHERE id = 'b1'").get().status, "received");
-	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM conversation_labels").get().n, 0);
+	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM message_labels").get().n, 0);
 });
 
 test("a delegate may label but not move, and a read-only reader may do neither", async (t) => {
@@ -161,7 +161,7 @@ test("a delegate may label but not move, and a read-only reader may do neither",
 	assert.equal((await delegate.update("b1", { mailboxIds: { [ORDERS]: true } })).notUpdated.b1.type, "forbidden", "a move to a label archives");
 	const reader = await setup(t, { permission: "read_only" });
 	assert.equal((await reader.update("b1", { [`mailboxIds/${ORDERS}`]: true })).notUpdated.b1.type, "forbidden");
-	assert.equal(reader.sqlite.prepare("SELECT count(*) AS n FROM conversation_labels").get().n, 0);
+	assert.equal(reader.sqlite.prepare("SELECT count(*) AS n FROM message_labels").get().n, 0);
 });
 
 test("a label in use is only deleted when the client asks for it, and its mail stays", async (t) => {
@@ -178,7 +178,7 @@ test("a label in use is only deleted when the client asks for it, and its mail s
 });
 
 test("mail still filed in an old folder is readable and moves back to the inbox", async (t) => {
-	const { sqlite, boxes, update, query, totals } = await setup(t, { extra: "UPDATE messages SET folder_id = 'orders' WHERE id = 'b1';" + label("orders", "b1") });
+	const { sqlite, boxes, update, query, totals } = await setup(t, { extra: "INSERT INTO folders (id, user_id, mailbox_id, name, color, created_at) VALUES ('orders', 'admin', 'mb-team', 'Orders', '#2563eb', 1); UPDATE messages SET folder_id = 'orders' WHERE id = 'b1';" + label("orders", "b1") });
 	assert.deepEqual(await boxes("b1"), [ORDERS]);
 	assert.deepEqual(await query({ inMailbox: ORDERS }), ["b1"]);
 	assert.deepEqual((await totals())[ORDERS], [1, 1], "counted once");

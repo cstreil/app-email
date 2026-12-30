@@ -35,6 +35,7 @@
 			"jmap_changes",
 			"jmap_mailbox_revisions",
 			"jmap_query_cache",
+			"labels",
 			"mailbox_access",
 			"mailbox_aliases",
 			"mailbox_promotion_settings",
@@ -42,6 +43,7 @@
 			"mailboxes",
 			"message_action_undo_claims",
 			"message_attachments",
+			"message_labels",
 			"messages",
 			"outbound_jobs",
 			"send_as_addresses",
@@ -211,7 +213,9 @@
 				"column": "r2_key"
 			}
 		],
-		"needs": {"spam-filter": "email-spamml@0.2.1"},
+		"needs": {
+			"spam-filter": "email-spamml@0.2.1"
+		},
 		"sdk": "^1.4.0",
 		"isolated": true,
 		"dataRemoval": "empty",

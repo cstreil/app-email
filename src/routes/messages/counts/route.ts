@@ -9,6 +9,7 @@ import { scheduledMessageCondition } from "@mailflare/plugin-sdk/host/lib/email/
 import { draftsVisibleTo } from "@mailflare/plugin-sdk/host/lib/email/draft-access";
 import { countLabels } from "@mailflare/plugin-sdk/host/lib/labels/service";
 import { activePromotionModes, applyPromotionCounts, buildMessageCounts } from "./utils";
+import { inSystemFolder } from "@mailflare/plugin-sdk/host/lib/messages/place";
 import { loadPromotionModes } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
 import { getMailboxAccessLevel, listAccessibleMailboxIds } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 import { scopeUnifiedMailboxes } from "@mailflare/plugin-sdk/host/lib/plugins/host";
@@ -76,12 +77,7 @@ async function getHandler(request: Request) {
 	]);
 
 	const counts = buildMessageCounts(rows);
-	for (const [id, labelCount] of Object.entries(labelCounts)) {
-		const current = counts.customFolders[id] ?? { total: 0, unread: 0 };
-		current.total += labelCount.total;
-		current.unread += labelCount.unread;
-		counts.customFolders[id] = current;
-	}
+	counts.labels = labelCounts;
 	counts.folders.scheduled.total = rows.reduce((total, row) => total + (Number(row.scheduledTotal) || 0), 0);
 
 	// Promotions get their own query, and only for mailboxes that opted in, so the grouped query above is unchanged.
@@ -94,8 +90,7 @@ async function getHandler(request: Request) {
 			.where(and(
 				inArray(messages.mailboxId, activeIds),
 				eq(messages.direction, "inbound"),
-				eq(messages.status, "received"),
-				isNull(messages.folderId),
+				inSystemFolder("inbox"),
 				eq(messages.category, "promotions"),
 				or(isNull(messages.snoozedUntil), lte(messages.snoozedUntil, new Date())),
 			))

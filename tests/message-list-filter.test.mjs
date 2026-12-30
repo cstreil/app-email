@@ -10,7 +10,7 @@ const { app, newDatabase } = await loadApp("message-list-filter", `
 `, { mocks: { "@/lib/auth/cookies": "export async function getCurrentUser(){return {id:'delegate',email:'delegate@example.com',role:'user'}}" } });
 
 const seed = `${sharedMailboxSeed("full_access")}
-	INSERT INTO folders (id, user_id, mailbox_id, name, created_at) VALUES ('orders', 'admin', 'mb-team', 'Orders', 1);
+	INSERT INTO labels (id, user_id, mailbox_id, name, color, keyword, sort_order, created_at) VALUES ('orders', 'admin', 'mb-team', 'Orders', '#2563eb', 'orders', 0, 1);
 	INSERT INTO messages (id, user_id, mailbox_id, direction, from_addr, to_addr, subject, status, read, starred, private_draft, thread_id, created_at) VALUES
 		('m1', 'admin', 'mb-team', 'inbound', 'anna@example.net', 'team@example.com', 'Invoice January', 'received', 0, 1, 0, 't1', 60),
 		('m2', 'admin', 'mb-team', 'inbound', 'news@example.net', 'team@example.com', 'Newsletter', 'received', 1, 0, 0, 't2', 50),
@@ -18,7 +18,7 @@ const seed = `${sharedMailboxSeed("full_access")}
 		('m4', 'admin', 'mb-team', 'inbound', 'cara@example.net', 'team@example.com', 'Trip planning', 'received', 1, 1, 0, 't4', 30),
 		('m5', 'admin', 'mb-team', 'inbound', 'anna@example.net', 'team@example.com', 'Old invoice', 'archived', 0, 1, 0, 't5', 20),
 		('m6', 'admin', 'mb-team', 'inbound', 'anna@example.net', 'team@example.com', 'Another invoice', 'received', 0, 1, 0, 't6', 10);
-	INSERT INTO conversation_labels (id, folder_id, mailbox_id, thread_key, created_at) VALUES ('l1', 'orders', 'mb-team', 't1', 1), ('l2', 'orders', 'mb-team', 't5', 1);
+	INSERT INTO message_labels (label_id, message_id, mailbox_id, created_at) VALUES ('orders', 'm1', 'mb-team', 1), ('orders', 'm5', 'mb-team', 1);
 `;
 
 async function setup(t) {

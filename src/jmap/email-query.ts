@@ -1,27 +1,29 @@
 import { aliasedTable, and, asc, desc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, ne, not, notInArray, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
-import { conversationLabels, mailboxPromotionSettings, messageAttachments, messages } from "@mailflare/plugin-sdk/host/db/schema";
-import { hasLabelId, labelledMessages } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
+import { labels, mailboxPromotionSettings, messageAttachments, messageLabels, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { hasLabelId } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
+import { inFolder, inSystemFolder } from "@mailflare/plugin-sdk/host/lib/messages/place";
 import { concatText, containsLike, escapeLike, insensitiveLike as like, matchEverything, matchNothing } from "@mailflare/plugin-sdk/host/db/sql";
 import { KEYWORD_DRAFT, KEYWORD_FLAGGED, KEYWORD_PROMOTION, KEYWORD_SEEN } from "./constants";
 import { invalidArguments, unsupportedFilter } from "./errors";
 import { normalizeMessageId } from "@mailflare/plugin-sdk/host/lib/email/threading";
-import { decodeMailboxRef, LABELLESS_STATUSES, roleToStatus } from "./ids";
+import { decodeMailboxRef, LABELLESS_STATUSES } from "./ids";
 import type { Comparator, Filter, FilterCondition, MailboxRef } from "./types";
 
 const showsLabels = notInArray(messages.status, [...LABELLESS_STATUSES]);
+
+function placeOfRole(role: "inbox" | "sent" | "drafts" | "archive" | "junk" | "trash"): "inbox" | "sent" | "drafts" | "archive" | "spam" | "trash" {
+	if (role === "junk") return "spam";
+	return role;
+}
 
 /** The SQL predicate for "is in this JMAP Mailbox". */
 export function mailboxRefCondition(ref: MailboxRef): SQL {
 	const base = eq(messages.mailboxId, ref.mailboxId);
 	if (ref.kind === "account") return base;
-	// isNotNull keeps the predicate false rather than NULL for unfiled rows, so a
-	// negated folder condition (NOT) still matches them.
-	if (ref.kind === "folder") return and(base, or(and(isNotNull(messages.folderId), eq(messages.folderId, ref.folderId)), and(showsLabels, hasLabelId(ref.folderId))))!;
-	const status = roleToStatus(ref.role);
-	if (ref.role === "inbox") return and(base, eq(messages.status, status), isNull(messages.folderId))!;
-	if (ref.role === "sent") return and(base, inArray(messages.status, ["sent", "queued", "failed"]), isNull(messages.folderId))!;
-	return and(base, eq(messages.status, status), isNull(messages.folderId))!;
+	// A folder ref can name a real folder or, until labels become keywords, a label.
+	if (ref.kind === "folder") return and(base, or(inFolder(ref.folderId), and(showsLabels, hasLabelId(ref.folderId))))!;
+	return and(base, inSystemFolder(placeOfRole(ref.role)))!;
 }
 
 /**
@@ -34,10 +36,12 @@ function outsideMailboxes(mailboxId: string, refs: MailboxRef[]): SQL {
 	if (refs.some((ref) => ref.kind === "account")) return not(base);
 	const listedFolders = refs.flatMap((ref) => (ref.kind === "folder" ? [ref.folderId] : []));
 	const listedRoles = refs.filter((ref) => ref.kind === "role").map(mailboxRefCondition);
-	const inUnlistedRole = listedRoles.length ? and(isNull(messages.folderId), not(or(...listedRoles)!)) : isNull(messages.folderId);
-	const inUnlistedFolder = listedFolders.length ? and(isNotNull(messages.folderId), notInArray(messages.folderId, listedFolders)) : isNotNull(messages.folderId);
-	const unlistedLabel = and(eq(conversationLabels.mailboxId, mailboxId), listedFolders.length ? notInArray(conversationLabels.folderId, listedFolders) : undefined)!;
-	const hasUnlistedLabel = and(showsLabels, inArray(messages.id, sql`(${labelledMessages(sql`${messages.id}`, unlistedLabel)})`));
+	const inUnlistedRole = listedRoles.length ? and(sql`${messages.folderId} is null`, not(or(...listedRoles)!)) : sql`${messages.folderId} is null`;
+	const inUnlistedFolder = listedFolders.length ? and(sql`${messages.folderId} is not null`, notInArray(messages.folderId, listedFolders)) : sql`${messages.folderId} is not null`;
+	const hasUnlistedLabel = and(showsLabels, inArray(
+		messages.id,
+		sql`(SELECT ${messageLabels.messageId} FROM ${messageLabels} WHERE ${messageLabels.mailboxId} = ${messages.mailboxId}${listedFolders.length ? sql` AND ${notInArray(messageLabels.labelId, listedFolders)}` : sql``})`,
+	));
 	return or(not(base), inUnlistedRole, inUnlistedFolder, hasUnlistedLabel)!;
 }
 

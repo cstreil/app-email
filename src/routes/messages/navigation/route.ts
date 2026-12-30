@@ -10,6 +10,7 @@ import { getCurrentUser } from "@mailflare/plugin-sdk/host/lib/auth/cookies";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { categoryScopeCondition } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
 import { hasLabelId, inLabelView } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
+import { inFolder, inSystemFolder } from "@mailflare/plugin-sdk/host/lib/messages/place";
 import { buildSearchConditions } from "@mailflare/plugin-sdk/host/lib/search/conditions";
 import { getRequestTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { getMailboxAccessLevel, listAccessibleMailboxIds } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
@@ -67,36 +68,31 @@ async function getHandler(request: Request) {
 	if (labelId) {
 		conditions.push(hasLabelId(labelId), inLabelView);
 	} else if (folder === "inbox") {
-		conditions.push(eq(messages.direction, "inbound"));
-		conditions.push(eq(messages.status, "received"));
 		if (!folderId) {
-			conditions.push(isNull(messages.folderId));
+			conditions.push(inSystemFolder("inbox"));
 			conditions.push(or(isNull(messages.snoozedUntil), lte(messages.snoozedUntil, new Date()))!);
 			// Same predicate as the list, so reader prev/next never steps onto a row the list hides.
 			const hidden = await categoryScopeCondition(db, scope, "inbox");
 			if (hidden) conditions.push(hidden);
 		}
 	} else if (folder === "promotions") {
-		conditions.push(eq(messages.status, "received"));
-		conditions.push(isNull(messages.folderId));
+		conditions.push(inSystemFolder("inbox"));
 		conditions.push(or(isNull(messages.snoozedUntil), lte(messages.snoozedUntil, new Date()))!);
 		conditions.push((await categoryScopeCondition(db, scope, "promotions"))!);
 	} else if (folder === "starred") {
 		conditions.push(eq(messages.starred, true));
 		conditions.push(notInArray(messages.status, ["trash", "spam"]));
 	} else if (folder === "snoozed") {
-		conditions.push(eq(messages.status, "received"));
-		conditions.push(isNull(messages.folderId));
+		conditions.push(inSystemFolder("inbox"));
 		conditions.push(gt(messages.snoozedUntil, new Date()));
 	} else if (folder === "sent") {
-		conditions.push(eq(messages.direction, "outbound"));
-		conditions.push(eq(messages.status, "sent"));
+		conditions.push(inSystemFolder("sent"));
 	} else if (folder === "scheduled") {
 		conditions.push(scheduledMessageCondition(db));
 	} else {
-		conditions.push(eq(messages.status, folder));
+		conditions.push(inSystemFolder(folder === "archived" ? "archive" : folder as "drafts" | "spam" | "trash"));
 	}
-	if (folderId) conditions.push(eq(messages.folderId, folderId));
+	if (folderId) conditions.push(inFolder(folderId));
 	// Keep previous/next inside the filtered list: same filter and search conditions as the list route.
 	if (starred === "true" && folder !== "starred") {
 		conditions.push(eq(messages.starred, true));

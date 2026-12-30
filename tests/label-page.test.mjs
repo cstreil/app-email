@@ -11,7 +11,7 @@ const { app, newDatabase } = await loadApp("label-page", `
 `, { mocks: { "@/lib/auth/cookies": "export async function getCurrentUser(){return {id:'delegate',email:'delegate@example.com',role:'user'}}" } });
 
 const seed = `${sharedMailboxSeed("full_access")}
-	INSERT INTO folders (id, user_id, mailbox_id, name, created_at) VALUES ('orders', 'admin', 'mb-team', 'Orders', 1);
+	INSERT INTO labels (id, user_id, mailbox_id, name, color, keyword, sort_order, created_at) VALUES ('orders', 'admin', 'mb-team', 'Orders', '#2563eb', 'orders', 0, 1);
 	INSERT INTO messages (id, user_id, mailbox_id, direction, from_addr, to_addr, subject, status, read, private_draft, thread_id, created_at) VALUES
 		('in', 'admin', 'mb-team', 'inbound', 'x@example.net', 'team@example.com', 'S', 'received', 0, 0, 't', 2),
 		('arch', 'admin', 'mb-team', 'inbound', 'x@example.net', 'team@example.com', 'S', 'archived', 0, 0, 't', 3),
@@ -20,7 +20,7 @@ const seed = `${sharedMailboxSeed("full_access")}
 		('gone', 'admin', 'mb-team', 'inbound', 'x@example.net', 'team@example.com', 'S', 'trash', 0, 0, 't', 6),
 		('junk', 'admin', 'mb-team', 'inbound', 'x@example.net', 'team@example.com', 'S', 'spam', 0, 0, 't', 7),
 		('other', 'admin', 'mb-team', 'inbound', 'x@example.net', 'team@example.com', 'S', 'archived', 0, 0, 'u', 8);
-	INSERT INTO conversation_labels (id, folder_id, mailbox_id, thread_key, created_at) VALUES ('l1', 'orders', 'mb-team', 't', 1);
+	INSERT INTO message_labels (label_id, message_id, mailbox_id, created_at) VALUES ('orders', 'in', 'mb-team', 1), ('orders', 'arch', 'mb-team', 1), ('orders', 'out', 'mb-team', 1), ('orders', 'draft', 'mb-team', 1), ('orders', 'gone', 'mb-team', 1), ('orders', 'junk', 'mb-team', 1);
 `;
 
 test("the page of a label lists inbox, archived and sent mail, but no drafts, trash or spam", async (t) => {
@@ -46,7 +46,7 @@ test("the page of a label lists inbox, archived and sent mail, but no drafts, tr
 	const next = await get(app.navigation, "/api/messages/navigation?folder=inbox&mailboxId=mb-team&labelId=orders");
 	assert.deepEqual(next.messages.map((message) => message.id), ["out", "arch", "in"]);
 	const { counts } = await get(app.counts, "/api/messages/counts?mailboxId=mb-team");
-	assert.deepEqual(counts.customFolders.orders, { total: 3, unread: 2 }, "sent mail is never unread");
+	assert.deepEqual(counts.labels.orders, { total: 3, unread: 2 }, "sent mail is never unread");
 	const inbox = await get(app.list, `/api/messages?${app.getMessageQueryParams("inbox", "mb-team")}`);
 	assert.deepEqual(inbox.messages.map((message) => message.id), ["in"]);
 });

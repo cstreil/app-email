@@ -3,6 +3,7 @@ import type { getDb } from "@mailflare/plugin-sdk/host/db";
 import { mailboxSenderPreferences, messages } from "@mailflare/plugin-sdk/host/db/schema";
 import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { chunk, MAX_REFILE_ROWS, REFILE_CHUNK_SIZE, refileCutoff, type RefileTarget } from "@mailflare/plugin-sdk/host/lib/promotions/refile-utils";
+import { inSystemFolder } from "@mailflare/plugin-sdk/host/lib/messages/place";
 
 type Db = ReturnType<typeof getDb>;
 
@@ -12,8 +13,7 @@ function stillToMove(mailboxId: string, senderAddress: string, target: RefileTar
 		eq(messages.mailboxId, mailboxId),
 		eq(messages.senderAddress, senderAddress),
 		eq(messages.direction, "inbound"),
-		eq(messages.status, "received"),
-		isNull(messages.folderId),
+		inSystemFolder("inbox"),
 		// `primary` counts as Inbox, so moving to Promotions changes null and primary rows, and moving to Inbox changes only promotions.
 		target === "promotions" ? or(isNull(messages.category), ne(messages.category, "promotions")) : eq(messages.category, "promotions"),
 	)!;

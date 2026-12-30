@@ -9,7 +9,7 @@ const { app, newDatabase } = await loadApp("message-navigation-order", `
 `, { mocks: { "@/lib/auth/cookies": "export async function getCurrentUser(){return {id:'delegate',email:'delegate@example.com',role:'user'}}" } });
 
 const seed = `${sharedMailboxSeed("full_access")}
-	INSERT INTO folders (id, user_id, mailbox_id, name, created_at) VALUES ('orders', 'admin', 'mb-team', 'Orders', 1);
+	INSERT INTO labels (id, user_id, mailbox_id, name, color, keyword, sort_order, created_at) VALUES ('orders', 'admin', 'mb-team', 'Orders', '#2563eb', 'orders', 0, 1);
 	INSERT INTO messages (id, user_id, mailbox_id, direction, from_addr, to_addr, subject, status, read, starred, private_draft, thread_id, created_at) VALUES
 		('a', 'admin', 'mb-team', 'inbound', 'x@example.net', 'team@example.com', 'Alpha', 'received', 0, 0, 0, 'ta', 60),
 		('b', 'admin', 'mb-team', 'inbound', 'x@example.net', 'team@example.com', 'Beta', 'received', 1, 0, 0, 'tb', 50),
@@ -17,7 +17,7 @@ const seed = `${sharedMailboxSeed("full_access")}
 		('c2', 'admin', 'mb-team', 'inbound', 'x@example.net', 'team@example.com', 'Gamma two', 'received', 1, 0, 0, 'tc', 30),
 		('c3', 'admin', 'mb-team', 'inbound', 'x@example.net', 'team@example.com', 'Gamma three', 'received', 1, 0, 0, 'tc', 20),
 		('d', 'admin', 'mb-team', 'inbound', 'x@example.net', 'team@example.com', 'Delta', 'received', 0, 0, 0, 'td', 10);
-	INSERT INTO conversation_labels (id, folder_id, mailbox_id, thread_key, created_at) VALUES ('l1', 'orders', 'mb-team', 'tc', 1);
+	INSERT INTO message_labels (label_id, message_id, mailbox_id, created_at) VALUES ('orders', 'c1', 'mb-team', 1), ('orders', 'c2', 'mb-team', 1), ('orders', 'c3', 'mb-team', 1);
 `;
 
 async function setup(t) {

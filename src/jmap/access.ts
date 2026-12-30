@@ -1,7 +1,8 @@
 import { and, eq, inArray } from "drizzle-orm";
-import { folders, mailboxes } from "@mailflare/plugin-sdk/host/db/schema";
+import { folders, labels, mailboxes } from "@mailflare/plugin-sdk/host/db/schema";
 import { listAccessibleMailboxes } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 import { getMailboxDomainAddresses } from "@mailflare/plugin-sdk/host/lib/mailboxes/domain-addresses";
+import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 import type { AccessibleMailbox, JmapContext } from "./types";
 
 /** Every Mailflare mailbox the key's user can read, in a JMAP-shaped record. */
@@ -45,9 +46,31 @@ export async function listFoldersByMailbox(ctx: JmapContext, mailboxIds: string[
 		.select({ id: folders.id, mailboxId: folders.mailboxId, name: folders.name })
 		.from(folders)
 		.where(inArray(folders.mailboxId, mailboxIds));
+	const seen = new Set<string>();
 	for (const row of rows) {
 		const list = result.get(row.mailboxId) ?? [];
-		list.push({ id: row.id, name: row.name });
+		if (!seen.has(row.id)) {
+			seen.add(row.id);
+			list.push({ id: row.id, name: row.name });
+		}
+		result.set(row.mailboxId, list);
+	}
+	// Until JMAP labels become keywords, a label is still listed as a folder-shaped mailbox.
+	let labelRows: Array<{ id: string; mailboxId: string; name: string }> = [];
+	try {
+		labelRows = await ctx.db
+			.select({ id: labels.id, mailboxId: labels.mailboxId, name: labels.name })
+			.from(labels)
+			.where(inArray(labels.mailboxId, mailboxIds));
+	} catch (error) {
+		if (!isMissingTableError(error)) throw error;
+	}
+	for (const row of labelRows) {
+		const list = result.get(row.mailboxId) ?? [];
+		if (!seen.has(row.id)) {
+			seen.add(row.id);
+			list.push({ id: row.id, name: row.name });
+		}
 		result.set(row.mailboxId, list);
 	}
 	return result;

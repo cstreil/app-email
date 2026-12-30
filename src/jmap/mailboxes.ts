@@ -1,9 +1,9 @@
 import { isArgumentObject, responseMap } from "./request-utils";
 import { and, count, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { mailboxChangesSince } from "./changes";
-import { conversationLabels, folders, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { folders, labels, messageLabels, messages } from "@mailflare/plugin-sdk/host/db/schema";
 import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
-import { hasLabelId, labelledMessages } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
+import { hasLabelId } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
 import { draftsVisibleTo } from "@mailflare/plugin-sdk/host/lib/email/draft-access";
 import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { JmapError } from "./errors";
@@ -76,27 +76,25 @@ const LABEL_COUNT_BATCH = 50;
 /** Messages per label. Mail that is also filed under the label's old folder is already counted there. */
 async function scanLabelCounts(ctx: JmapContext, mailboxIds: string[]) {
 	const rows: Array<{ mailboxId: string | null; labelId: string; total: number; unread: number }> = [];
-	// UNION drops a message matched both by its thread id and by its own id.
-	const pairs = labelledMessages(sql`${conversationLabels.folderId} AS label_id, ${messages.id} AS message_id`, undefined, sql`UNION`);
 	try {
 		for (let offset = 0; offset < mailboxIds.length; offset += LABEL_COUNT_BATCH) {
 			rows.push(...(await ctx.db
 				.select({
 					mailboxId: messages.mailboxId,
-					labelId: sql<string>`labelled.label_id`,
+					labelId: messageLabels.labelId,
 					total: count(),
 					unread: sql<number>`sum(case when not ${messages.read} and ${messages.direction} = 'inbound' then 1 else 0 end)`,
 				})
-				.from(sql`(${pairs}) AS labelled`)
-				.crossJoin(messages)
+				.from(messageLabels)
+				.innerJoin(messages, eq(messages.id, messageLabels.messageId))
 				.where(and(
-					eq(messages.id, sql`labelled.message_id`),
 					inArray(messages.mailboxId, mailboxIds.slice(offset, offset + LABEL_COUNT_BATCH)),
+					eq(messageLabels.mailboxId, messages.mailboxId),
 					notInArray(messages.status, [...LABELLESS_STATUSES]),
-					or(isNull(messages.folderId), ne(messages.folderId, sql`labelled.label_id`)),
+					or(isNull(messages.folderId), ne(messages.folderId, messageLabels.labelId)),
 					draftsVisibleTo(ctx.auth.userId),
 				))
-				.groupBy(messages.mailboxId, sql`labelled.label_id`)));
+				.groupBy(messages.mailboxId, messageLabels.labelId)));
 		}
 	} catch (error) {
 		if (isMissingTableError(error)) return [];
@@ -299,6 +297,10 @@ export const mailboxSet: JmapMethodHandler = async (ctx, args) => {
 				.update(folders)
 				.set({ name: patch.name.trim() })
 				.where(and(eq(folders.id, ref.folderId), eq(folders.mailboxId, mailbox.id)));
+			await ctx.db
+				.update(labels)
+				.set({ name: patch.name.trim() })
+				.where(and(eq(labels.id, ref.folderId), eq(labels.mailboxId, mailbox.id)));
 		}
 		updated[id] = null;
 	}
@@ -316,22 +318,33 @@ export const mailboxSet: JmapMethodHandler = async (ctx, args) => {
 		}
 		// The folder id comes from the client: it must belong to the mailbox the permission was checked on.
 		const [folder] = await ctx.db.select({ id: folders.id }).from(folders).where(and(eq(folders.id, ref.folderId), eq(folders.mailboxId, mailbox.id))).limit(1);
-		if (!folder) {
+		const [labelRow] = await ctx.db.select({ id: labels.id }).from(labels).where(and(eq(labels.id, ref.folderId), eq(labels.mailboxId, mailbox.id))).limit(1);
+		if (!folder && !labelRow) {
 			notDestroyed[id] = { type: "notFound" };
 			continue;
 		}
-		if (args.onDestroyRemoveEmails) {
-			await ctx.db.update(messages).set({ status: "trash", folderId: null }).where(and(eq(messages.folderId, ref.folderId), eq(messages.mailboxId, mailbox.id)));
-		} else {
-			const [inUse] = await ctx.db.select({ n: count() }).from(messages).where(and(eq(messages.folderId, ref.folderId), eq(messages.mailboxId, mailbox.id), isNull(messages.snoozedUntil)));
-			// Deleting the label takes it off every conversation, so a client has to ask for that.
-			const [labelled] = await ctx.db.select({ id: messages.id }).from(messages).where(and(eq(messages.mailboxId, mailbox.id), notInArray(messages.status, [...LABELLESS_STATUSES]), hasLabelId(ref.folderId))).limit(1);
-			if ((inUse?.n ?? 0) > 0 || labelled) {
-				notDestroyed[id] = { type: "mailboxHasEmail" };
-				continue;
+		if (folder) {
+			if (args.onDestroyRemoveEmails) {
+				await ctx.db.update(messages).set({ status: "trash", folderId: null }).where(and(eq(messages.folderId, ref.folderId), eq(messages.mailboxId, mailbox.id)));
+			} else {
+				const [inUse] = await ctx.db.select({ n: count() }).from(messages).where(and(eq(messages.folderId, ref.folderId), eq(messages.mailboxId, mailbox.id), isNull(messages.snoozedUntil)));
+				if ((inUse?.n ?? 0) > 0) {
+					notDestroyed[id] = { type: "mailboxHasEmail" };
+					continue;
+				}
 			}
+			await ctx.db.delete(folders).where(and(eq(folders.id, ref.folderId), eq(folders.mailboxId, mailbox.id)));
 		}
-		await ctx.db.delete(folders).where(and(eq(folders.id, ref.folderId), eq(folders.mailboxId, mailbox.id)));
+		if (labelRow) {
+			if (!args.onDestroyRemoveEmails) {
+				const [labelled] = await ctx.db.select({ id: messages.id }).from(messages).where(and(eq(messages.mailboxId, mailbox.id), notInArray(messages.status, [...LABELLESS_STATUSES]), hasLabelId(ref.folderId))).limit(1);
+				if (labelled) {
+					notDestroyed[id] = { type: "mailboxHasEmail" };
+					continue;
+				}
+			}
+			await ctx.db.delete(labels).where(and(eq(labels.id, ref.folderId), eq(labels.mailboxId, mailbox.id)));
+		}
 		destroyed.push(id);
 	}
 
