@@ -3,7 +3,6 @@ import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { users } from "@mailflare/plugin-sdk/host/db/schema";
 import { getEmailAddress } from "@mailflare/plugin-sdk/host/lib/email/address";
 import { resolveInboundAddress } from "@mailflare/plugin-sdk/host/lib/email/routing";
-import { getLicenseEntitlements } from "@mailflare/plugin-sdk/host/lib/licenses/service";
 
 export const MAILFLARE_FORWARDED_HEADER = "X-Mailflare-Forwarded";
 
@@ -50,7 +49,6 @@ export async function getAccountForwardingDestination(
 	env: CloudflareEnv,
 	recipient: string,
 ): Promise<string | null> {
-	if (!(await getLicenseEntitlements(env)).canForwardEmail) return null;
 	const db = getDb(env);
 	const decision = await resolveInboundAddress(db, recipient);
 	if (!decision?.mailbox) return null;

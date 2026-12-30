@@ -55,8 +55,6 @@ await build({
 			b.onLoad({ filter: /.*/, namespace: "admin-auth-stub" }, () => ({
 				contents: `
 					export async function authenticateAdminApiKey() { return globalThis.__adminKeyAuth ?? null; }
-					export async function canShareAdminMailboxes() { return true; }
-					export async function canManageAdminAccounts() { return true; }
 				`,
 			}));
 			b.onResolve({ filter: /^@\/lib\/email\/send$/ }, () => ({ path: "@/lib/email/send", namespace: "auto-reply-send-stub" }));

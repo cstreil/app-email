@@ -3,7 +3,6 @@ import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { mailboxes, users } from "@mailflare/plugin-sdk/host/db/schema";
 import { canManageUserAccount, canManageUsers } from "@mailflare/plugin-sdk/host/lib/auth/admin";
 import type { SessionUser } from "@mailflare/plugin-sdk/host/lib/auth/types";
-import { getLicenseEntitlements } from "@mailflare/plugin-sdk/host/lib/licenses/service";
 import { getMailboxAccessLevel } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 
 /** Configuration access does not grant permission to read or send mail. */
@@ -22,7 +21,7 @@ export async function getMailboxSettingsAccess(
 		.innerJoin(users, eq(mailboxes.userId, users.id))
 		.where(and(eq(mailboxes.id, mailboxId), eq(mailboxes.disabled, false), isNull(users.deletedAt)))
 		.limit(1);
-	if (!owner || !canManageUserAccount(user, owner) || !(await getLicenseEntitlements(env)).canManageAccounts) {
+	if (!owner || !canManageUserAccount(user, owner)) {
 		return access;
 	}
 

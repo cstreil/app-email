@@ -16,7 +16,6 @@ import { MailboxProvider, useSelectedMailbox } from "@mailflare/plugin-sdk/host/
 import { MailboxSelector } from "@mailflare/plugin-sdk/host/components/mailbox-selector";
 import { useAssistantPanel } from "@mailflare/plugin-sdk/host/components/agent/use-assistant-panel";
 import { AssistantOpenContext } from "@mailflare/plugin-sdk/host/components/agent/assistant-open-state";
-import { LicenseIndicator } from "@mailflare/plugin-sdk/host/components/license-indicator";
 import { ShortcutsProvider } from "@mailflare/plugin-sdk/host/components/shortcuts";
 import { SidebarProvider, useSidebar } from "@mailflare/plugin-sdk/host/components/sidebar-state";
 import { SidebarAside, MobileMenuButton } from "@mailflare/plugin-sdk/host/components/sidebar-aside";
@@ -167,7 +166,6 @@ function MailHeader({ filter, assistantEnabled, onAskAssistant, assistantButton,
 			<MailSearchInput filter={filter} assistantEnabled={assistantEnabled} onAskAssistant={onAskAssistant} />
 			<div className="hidden min-w-0 flex-1 md:block" />
 			<div className="mail-header-right flex shrink-0 items-center gap-1 md:gap-0">
-				<LicenseIndicator />
 				<Suspense fallback={null}><SettingsModal /></Suspense>
 				{assistantButton}
 				<MailboxSelector />
