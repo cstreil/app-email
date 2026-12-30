@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
 import type { Message, MessageFilterOptions, MessageFolder } from "@mailflare/plugin-sdk/host/hooks/types";
 
 export type MessageListPageData = {
@@ -24,10 +24,12 @@ export type MessageListPagesProps = {
 	onPageData: (index: number, data: MessageListPageData | null) => void;
 	selectedIds: Set<string>;
 	scrollElement: HTMLDivElement | null;
+	/** Ids a refetch must not drop (the opened unread mail stays in the filtered list). */
+	keepRef?: RefObject<Set<string>>;
 	renderRow: (message: Message) => ReactNode;
 };
 
-export type MessageListPageProps = Pick<MessageListPagesProps, "query" | "pageSize" | "onPageData" | "renderRow"> & {
+export type MessageListPageProps = Pick<MessageListPagesProps, "query" | "pageSize" | "onPageData" | "renderRow" | "keepRef"> & {
 	index: number;
 	height: number;
 	onHeight: (index: number, height: number) => void;

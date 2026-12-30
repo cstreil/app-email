@@ -67,7 +67,7 @@ function ToastBody({ toast, text }: { toast: PromotionToastEntry; text: string }
 	}
 
 	const always = toast.always;
-	const buttonClass = "inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-md bg-white/20 px-2.5 py-1 font-semibold hover:bg-white/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-neutral-900 max-md:min-h-11";
+	const buttonClass = "inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13.5px] font-semibold text-accent transition-colors hover:bg-accent-selected focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus max-md:min-h-11";
 	return (
 		<section
 			role="region"
@@ -84,10 +84,10 @@ function ToastBody({ toast, text }: { toast: PromotionToastEntry; text: string }
 				if (event.key === "Escape") dismiss();
 			}}
 			className={cn(
-				"fixed z-30 flex w-[calc(100vw-3rem)] items-start gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-white shadow-lg ring-1 ring-black/10 backdrop-blur-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80",
-				"inset-x-6 top-[max(0.75rem,env(safe-area-inset-top,0px))] max-md:z-[500]",
-				"md:top-auto md:bottom-6 md:w-[min(26rem,calc(100vw-3rem))] md:[inset-inline-end:auto] md:[inset-inline-start:1.5rem]",
-				toast.tone === "error" ? "bg-red-700" : toast.tone === "warn" ? "bg-amber-800 dark:bg-amber-200" : "bg-neutral-900/95 dark:bg-neutral-200/95",
+				"fixed z-[120] flex min-h-12 w-[calc(100vw-24px)] max-w-[26rem] items-start gap-4 rounded-xl bg-surface py-2 pe-1.5 ps-[18px] text-[13.5px] font-medium tracking-[-0.003em] shadow-toast focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus",
+				"inset-x-0 bottom-[calc(var(--app-bar-height,0px)+env(safe-area-inset-bottom,0px)+16px)] mx-auto max-md:z-[500]",
+				"md:bottom-6 md:mx-0 md:w-[min(26rem,calc(100vw-3rem))] md:[inset-inline-end:auto] md:[inset-inline-start:calc(var(--app-rail-width,0px)+1.5rem)]",
+				toast.tone === "error" ? "text-danger-strong" : toast.tone === "warn" ? "text-warning" : "text-fg",
 			)}
 		>
 			<p className="min-w-0 flex-1 break-words py-0.5">{text}</p>
@@ -107,7 +107,7 @@ function ToastBody({ toast, text }: { toast: PromotionToastEntry; text: string }
 				type="button"
 				onClick={dismiss}
 				aria-label={t("promotions.toast.dismiss")}
-				className="-m-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-base leading-none text-white/75 hover:bg-white/15 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-neutral-900 max-md:h-11 max-md:w-11"
+				className="-me-0.5 inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-base leading-none text-fg-muted transition-colors hover:bg-field hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus max-md:size-11"
 			>
 				<span aria-hidden="true">×</span>
 			</button>

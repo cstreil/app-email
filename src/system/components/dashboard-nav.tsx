@@ -6,15 +6,19 @@ import { folderColorKeys } from "@mailflare/plugin-sdk/host/lib/folders/color-ke
 import type { TranslationKey } from "@mailflare/plugin-sdk/host/lib/i18n/types";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { usePathname, useRouter } from "next/navigation";
+import Link from "next/link";
+import clsx from "clsx";
 import {
   Archive,
   BellOff,
   CalendarClock,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Edit02,
+  Edit04,
   FileText,
   Inbox,
-  MailPlus,
   Palette,
   Plus,
   Send,
@@ -22,7 +26,9 @@ import {
   Star,
   Tag,
   Trash2,
+  X,
 } from "@mailflare/plugin-sdk/host/components/icons";
+import { useBranding } from "@mailflare/plugin-sdk/host/components/branding-provider";
 import {
   DropdownMenuItem,
   DropdownMenuSeparator,
@@ -65,13 +71,11 @@ import { NavSectionHeader, useSectionOpen } from "@mailflare/plugin-sdk/host/com
 import { ReorderableList } from "./reorderable-list";
 import { readStorage, writeStorage } from "@mailflare/plugin-sdk/host/components/reorderable-list-utils";
 import { SidebarFooter } from "@mailflare/plugin-sdk/host/components/sidebar-footer";
-import { SidebarHeader } from "@mailflare/plugin-sdk/host/components/sidebar-header";
-import { SidebarScaffold } from "@mailflare/plugin-sdk/host/components/sidebar-scaffold";
 import { useSidebar } from "@mailflare/plugin-sdk/host/components/sidebar-state";
 import { PluginSlot } from "@mailflare/plugin-sdk/host/plugins/plugin-slot";
 
 const links = [
-  { href: "/compose", labelKey: "navigation.compose", icon: MailPlus, primary: true },
+  { href: "/compose", labelKey: "navigation.compose", icon: Edit04, primary: true },
   { href: "/inbox", labelKey: "navigation.inbox", icon: Inbox, preloadMessages: true },
   { href: "/promotions", labelKey: "navigation.promotions", icon: Tag, preloadMessages: true },
   { href: "/starred", labelKey: "navigation.starred", icon: Star, preloadMessages: true },
@@ -93,7 +97,7 @@ const links = [
 
 // Drafts, Archived, Spam, Trash and Subscriptions start tucked under "More...".
 const MORE_LINK_HREFS = ["/drafts", "/archived", "/spam", "/trash", "/subscriptions"];
-const MAX_VISIBLE_FOLDERS = 3;
+const MAX_VISIBLE_FOLDERS = 4;
 const MORE_OPEN_KEY = "mailflare:nav:more-open";
 const FOLDERS_OPEN_KEY = "mailflare:nav:folders-open";
 
@@ -103,21 +107,24 @@ const hydratedOnServer = () => false;
 
 function NavToggle({ expanded, onClick, collapsedLabel, expandedLabel }: { expanded: boolean; onClick: () => void; collapsedLabel?: string; expandedLabel?: string }) {
   const { t } = useLanguage();
+  const Chevron = expanded ? ChevronUp : ChevronDown;
   return (
     <button
       type="button"
       onClick={onClick}
       aria-expanded={expanded}
-      className="flex h-8 w-full items-center rounded-r-full pl-15.5 text-left text-[13.6px] text-neutral-700 transition-colors hover:bg-stone-200/60 max-md:min-h-11 max-md:pl-14 max-md:text-base font-[450]"
+      className="flex h-9 w-full items-center gap-3 rounded-control px-2.5 text-left text-sm font-normal tracking-[-0.003em] text-fg-secondary transition-colors hover:bg-surface-muted hover:text-fg max-md:h-11"
     >
-      {expanded ? (expandedLabel ?? t("navigation.less")) : (collapsedLabel ?? t("navigation.more"))}
+      <span className="grid size-[18px] shrink-0 place-items-center"><Chevron size={16} /></span>
+      <span className="min-w-0 flex-1 truncate">{expanded ? (expandedLabel ?? t("navigation.less")) : (collapsedLabel ?? t("navigation.more"))}</span>
     </button>
   );
 }
 
 export function DashboardNav({ className }: { className?: string }) {
   const { t } = useLanguage();
-  const { minimal, mobile } = useSidebar();
+  const branding = useBranding();
+  const { minimal, toggle } = useSidebar();
   const pathname = usePathname();
   const router = useRouter();
   // Storage is read after hydration so the server and first client render agree.
@@ -439,7 +446,7 @@ export function DashboardNav({ className }: { className?: string }) {
       )}
       
       {!minimal && foldersSectionOpen && folders.length === 0 && (
-        <div className="px-4 py-1.5 text-xs text-neutral-500">
+        <div className="px-2.5 py-1.5 text-xs text-fg-secondary">
           {t("navigation.noFolders")}
         </div>
       )}
@@ -467,9 +474,8 @@ export function DashboardNav({ className }: { className?: string }) {
                 link={{
                   href: `/labels/${folder.id}`,
                   label: folder.name,
-                  icon: Tag,
                   preloadMessages: true,
-                  iconColor: folder.color,
+                  dotColor: folder.color,
                   count: counts.customFolders[folder.id]?.unread,
                   onMessageDrop: (messageIds: string[]) => {
                     void dropMessagesOnLabel(messageIds, folder.id, pathname).catch(() => {});
@@ -485,10 +491,29 @@ export function DashboardNav({ className }: { className?: string }) {
   );
 
   return (
-    <SidebarScaffold className={className} header={<SidebarHeader href="/inbox" />} footer={<SidebarFooter />}>
-      {composeLink && !mobile && <NavItem labelClassName="font-medium" link={composeLink} />}
-      {minimal && <hr className="mx-6 my-2 border-neutral-200/70" />}
-      <PluginSlot name="mail.navigation" fallback={normalMenu} normal={normalMenu} />
-    </SidebarScaffold>
+    <nav aria-label={branding.appName} className={clsx("flex h-full min-h-0 flex-col", className)}>
+      <div className="flex h-[60px] shrink-0 items-center justify-between px-4 md:hidden">
+        <Link href="/inbox" className="flex min-w-0 items-center gap-2 text-fg">
+          <img src={branding.iconUrl} height={28} width={28} alt="" className="size-7 shrink-0 object-contain" />
+          <span className="truncate text-[18px] font-semibold tracking-[-0.025em]">{branding.appName}</span>
+        </Link>
+        <button
+          type="button"
+          onClick={toggle}
+          aria-label={t("navigation.close")}
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[10px] text-fg-secondary transition-colors hover:bg-surface-muted hover:text-fg"
+        >
+          <X size={20} />
+        </button>
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain px-3 pb-3 pt-2 [scrollbar-gutter:stable]">
+        {composeLink && <NavItem link={composeLink} />}
+        {minimal && <hr className="mx-3 my-2 border-line" />}
+        <PluginSlot name="mail.navigation" fallback={normalMenu} normal={normalMenu} />
+      </div>
+      <div className="shrink-0 pb-3">
+        <SidebarFooter />
+      </div>
+    </nav>
   );
 }

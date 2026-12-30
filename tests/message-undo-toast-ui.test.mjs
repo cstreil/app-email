@@ -205,7 +205,7 @@ test("live regions stay mounted while empty and applied actions announce politel
 	assert.ok(card.querySelector(`#${describedBy}`));
 });
 
-test("the stack sits at the top on phones, at the bottom left on desktop, and is keyboard reachable", async (t) => {
+test("the stack sits above the bottom bar on phones, bottom start beside the rail on desktop, and is keyboard reachable", async (t) => {
 	const app = await mount(t);
 	await act(async () => show());
 	await ui.flush();
@@ -214,16 +214,15 @@ test("the stack sits at the top on phones, at the bottom left on desktop, and is
 	assert.equal(region.tabIndex, 0);
 	assert.equal(region.getAttribute("aria-label"), "Message action notifications");
 	const classes = region.className;
-	assert.match(classes, /z-30/);
-	assert.match(classes, /md:\[inset-inline-start:1\.5rem\]/);
-	// Phones: full width under the status bar, above the compose button and the open dialogs. Desktop: bottom left.
-	assert.match(classes, /top-\[max\(0\.75rem,env\(safe-area-inset-top/);
+	assert.match(classes, /z-\[120\]/);
+	assert.match(classes, /md:\[inset-inline-start:calc\(var\(--app-rail-width,0px\)\+1\.5rem\)\]/);
+	// Phones: centred above the app bar. Desktop: bottom start next to the rail.
+	assert.match(classes, /bottom-\[calc\(var\(--app-bar-height,0px\)\+env\(safe-area-inset-bottom,0px\)\+16px\)\]/);
 	assert.match(classes, /max-md:z-\[500\]/);
 	assert.match(classes, /md:bottom-6/);
 
 	const close = app.container.querySelector('button[aria-label="Dismiss"]');
-	assert.match(close.className, /h-6/);
-	assert.match(close.className, /w-6/);
+	assert.match(close.className, /size-8/);
 	assert.match(close.className, /focus-visible:ring-2/);
 });
 

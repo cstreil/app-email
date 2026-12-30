@@ -2,15 +2,21 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatUserDate } from "@mailflare/plugin-sdk/host/lib/time/utils";
-import { ChevronsUpDown, Paperclip } from "@mailflare/plugin-sdk/host/components/icons";
-import { ContactAvatar } from "@mailflare/plugin-sdk/host/components/contacts/contact-avatar";
+import { AlertTriangle, ChevronDown, ChevronUp, ChevronsUpDown, Paperclip } from "@mailflare/plugin-sdk/host/components/icons";
+import { authFetch } from "@mailflare/plugin-sdk/host/lib/auth/client";
 import { QuotedEmailToggle } from "./quoted-email-toggle";
+import { SenderAvatar } from "./sender-avatar";
+import { MessageAttachmentViewer } from "../message-attachment-viewer";
+import { getAttachmentFileUrl } from "../message-attachment-viewer-utils";
+import { isAttachmentRiskCleared, startAttachmentDownload } from "../message-attachment-card-utils";
+import type { MessageAttachment } from "../../lib/email/reader/types";
 import { runSingleMessageAction } from "@mailflare/plugin-sdk/host/components/message-actions/utils";
 import { EmailHtmlRenderer } from "@mailflare/plugin-sdk/host/components/messages/email-html-renderer";
 import { useRemoteContent } from "./use-remote-content";
 import { getMessageBodyDisplay, resolveInlineAttachmentUrls } from "../../lib/email/reader/utils";
 
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
+import type { TranslationKey } from "@mailflare/plugin-sdk/host/lib/i18n/types";
 import { cn } from "@mailflare/plugin-sdk/host/lib/utils";
 import type { ConversationMessageCardProps, ConversationThreadProps } from "./conversation-thread-types";
 import { ThreadMessageActions } from "./thread-message-actions";
@@ -25,17 +31,14 @@ import {
 	getConversationSenderEmail,
 	partitionThread,
 } from "./conversation-thread-utils";
-import clsx from "clsx";
-
-import { Badge, Button, Skeleton } from "@mailflare/plugin-sdk/host/design-system";
+import { Skeleton } from "@mailflare/plugin-sdk/host/design-system";
 import { useDeferredConversationBody } from "./use-deferred-conversation-body";
-import { useMessageListVisibility } from "./message-list-visibility";
-import { useAssistantOpen } from "@mailflare/plugin-sdk/host/components/agent/assistant-open-state";
 import { isPreviewMode } from "./preview-mode";
 
 /**
- * The other messages in a conversation, ordered oldest to newest and collapsed
- * until opened. Readers can also expand the full visible portion at once.
+ * The other messages of a conversation, oldest to newest (or newest first when
+ * the reader chose that): slim folded rows that open into a quiet card. The
+ * message the reader opened is rendered by the page itself.
  */
 export function ConversationThread({
 	currentMessageId,
@@ -54,19 +57,17 @@ export function ConversationThread({
 	const slice = partitionThread(messages, currentMessageId, position, latestMessagesFirst);
 	const revealTarget = useRef<string | null>(null);
 
-	// A note chip can point at an email hidden inside the collapsed middle.
+	// A note chip can point at an email inside the conversation.
 	useEffect(() => {
 		function reveal(event: Event) {
 			const id = (event as CustomEvent<string>).detail;
-			if (expandedAll) return;
-			const hidden = partitionThread(messages, currentMessageId, position, latestMessagesFirst).slice(1, -1);
-			if (!hidden.some((message) => message.id === id)) return;
+			if (!slice.some((message) => message.id === id)) return;
 			revealTarget.current = id;
 			onExpandedAllChange(true);
 		}
 		window.addEventListener("mailflare:reveal-message", reveal);
 		return () => window.removeEventListener("mailflare:reveal-message", reveal);
-	}, [expandedAll, messages, currentMessageId, position, latestMessagesFirst, onExpandedAllChange]);
+	}, [messages, currentMessageId, position, latestMessagesFirst, onExpandedAllChange, slice]);
 
 	useEffect(() => {
 		if (!expandedAll || revealTarget.current === null) return;
@@ -76,75 +77,42 @@ export function ConversationThread({
 	}, [expandedAll]);
 
 	if (slice.length === 0) return null;
-	const firstMessage = slice[0];
-	const lastMessage = slice.at(-1)!;
-	const middleMessages = slice.slice(1, -1);
-	const collapsed = !expandedAll && middleMessages.length > 0;
-	const collapsedLabel = t(position === "before" ? "thread.messagesCollapsed.older" : "thread.messagesCollapsed.newer", { count: middleMessages.length });
+	const expandLabel = t(position === "before" ? "thread.messagesCollapsed.older" : "thread.messagesCollapsed.newer", { count: slice.length });
 
 	return (
 		<section
 			aria-label={position === "before" ? t("thread.earlier") : t("thread.later")}
-			className={cn(position === (latestMessagesFirst ? "before" : "after") ? "pb-6" : "")}
+			className={cn("mx-auto w-full max-w-[640px]", position === (latestMessagesFirst ? "before" : "after") ? "py-6" : "pb-6")}
 		>
-			<ol className={cn(!collapsed && "divide-y divide-neutral-200/50", latestMessagesFirst ? "border-y" : "border-t", "border-neutral-200/50")}>
-				<li className={"border-t-0"}>
-					<ConversationMessageCard
-						message={firstMessage}
-						mailboxId={mailboxId}
-						currentAccountName={currentAccountName}
-						ownAddress={ownAddress}
-						ownAddresses={ownAddresses}
-						showFullRecipientAddresses={showFullRecipientAddresses}
-					/>
-				</li>
-				{collapsed ? (
-					<li className="flex items-center justify-center gap-1 py-2 text-center border-y border-neutral-100 h-px my-4">
-						<span className="bg-white px-6 flex flex-row items-center gap-2">
-							<span className="text-sm font-medium text-neutral-600">{collapsedLabel}</span>
-						{middleMessages.some((message) => message.direction === "outbound" && (message.status === "failed" || message.deliveryFailure)) && (
-							<Badge variant="outline">{t("message.delivery.hidden")}</Badge>
-						)}
-							<Button
-								type="button"
-								onClick={() => onExpandedAllChange(true)}
-								aria-label={t("thread.expand", { label: collapsedLabel })}
-								title={t("thread.expand", { label: collapsedLabel })}
-								variant="round"
-								size="round"
-								className="text-neutral-500 hover:text-neutral-900"
-							>
-								<ChevronsUpDown className="h-4 w-4" />
-							</Button>
-						</span>
-					</li>
-				) : (
-					middleMessages.map((message) => (
-						<li key={message.id}>
-							<ConversationMessageCard
-								message={message}
-								mailboxId={mailboxId}
-								currentAccountName={currentAccountName}
-								ownAddress={ownAddress}
-								ownAddresses={ownAddresses}
-								showFullRecipientAddresses={showFullRecipientAddresses}
-							/>
-						</li>
-					))
-				)}
-				{lastMessage.id !== firstMessage.id && (
-					<li>
+			<ol className="flex flex-col gap-2">
+				{slice.map((message) => (
+					<li key={message.id}>
 						<ConversationMessageCard
-							message={lastMessage}
+							message={message}
 							mailboxId={mailboxId}
 							currentAccountName={currentAccountName}
 							ownAddress={ownAddress}
 							ownAddresses={ownAddresses}
+							defaultExpanded={expandedAll}
 							showFullRecipientAddresses={showFullRecipientAddresses}
 						/>
 					</li>
-				)}
+				))}
 			</ol>
+			{!expandedAll && (
+				<div className="mt-2 flex justify-center">
+					<button
+						type="button"
+						onClick={() => onExpandedAllChange(true)}
+						aria-label={t("thread.expand", { label: expandLabel })}
+						title={t("thread.expand", { label: expandLabel })}
+						className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-fg-muted transition-colors hover:bg-surface-muted hover:text-fg"
+					>
+						<ChevronsUpDown className="size-3.5" aria-hidden="true" />
+						{expandLabel}
+					</button>
+				</div>
+			)}
 		</section>
 	);
 }
@@ -160,20 +128,24 @@ export function ConversationMessageCard({
 }: ConversationMessageCardProps) {
 	const { t } = useLanguage();
 	const [locallyExpanded, setLocallyExpanded] = useState(defaultExpanded);
+	const [prevDefault, setPrevDefault] = useState(defaultExpanded);
+	if (defaultExpanded !== prevDefault) {
+		setPrevDefault(defaultExpanded);
+		setLocallyExpanded(defaultExpanded);
+	}
 	const [locallyRead, setLocallyRead] = useState(message.read);
 	const [detailsOpen, setDetailsOpen] = useState(false);
+	const [previewAttachment, setPreviewAttachment] = useState<MessageAttachment | null>(null);
 	const expanded = locallyExpanded;
 	const deferredBody = useDeferredConversationBody(message, expanded);
 	const sender = getConversationSender(message, currentAccountName);
 	const senderEmail = getConversationSenderEmail(message);
 	const remote = useRemoteContent(expanded ? senderEmail : undefined, message.status === "spam", expanded);
 	const recipients = getConversationRecipients(message, showFullRecipientAddresses ? "full" : "address");
-	// const href = `${getMessageBackHref(message.direction, message.status)}/${message.id}`;
 	const outbound = message.direction === "outbound";
 	const attachments = message.attachments.filter((attachment) => attachment.disposition === "attachment");
-	const { visible: messageListVisible } = useMessageListVisibility();
-	const isAssistantOpen = useAssistantOpen();
-	const isAnyPanelVisible = messageListVisible || isAssistantOpen;
+	const deliveryFailed = outbound && (message.status === "failed" || !!message.deliveryFailure);
+	const deliveryUnconfirmed = !message.deliveryFailure || message.deliveryFailure.kind === "unconfirmed" || message.deliveryFailure.outcomeUnknown;
 
 	const [prevRead, setPrevRead] = useState(message.read);
 	if (message.read !== prevRead) {
@@ -181,7 +153,7 @@ export function ConversationMessageCard({
 		setLocallyRead(message.read);
 	}
 
-	// A note chip can point at this email while the card is collapsed.
+	// A note chip can point at this email while the card is folded.
 	useEffect(() => {
 		function reveal(event: Event) {
 			if ((event as CustomEvent<string>).detail === message.id) setLocallyExpanded(true);
@@ -201,119 +173,163 @@ export function ConversationMessageCard({
 		};
 	}, [expanded, message.id, message.snippet, message.attachments, deferredBody.value]);
 
+	const timestamp = formatUserDate(message.createdAt, { month: "short", day: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+	const preview = message.snippet || t("thread.noPreview");
+	const collapseKey = "thread.collapse" as TranslationKey;
+	const collapseLabel = t(collapseKey) === collapseKey ? "Collapse" : t(collapseKey);
+
+	function expand() {
+		setLocallyExpanded((current) => !current);
+		if (locallyExpanded || locallyRead || isPreviewMode()) return;
+		setLocallyRead(true);
+		void runSingleMessageAction(message.id, "read", { undo: false }).catch(() => setLocallyRead(false));
+	}
+
+	async function downloadAttachment(attachment: MessageAttachment) {
+		const cleared = await isAttachmentRiskCleared(() => authFetch(getAttachmentFileUrl(message.id, attachment.id, "risk")));
+		if (!cleared) {
+			setPreviewAttachment(attachment);
+			return;
+		}
+		startAttachmentDownload(message.id, attachment.id, attachment.filename);
+	}
 
 	return (
-		<article data-message-id={message.id} className={cn("bg-white transition-colors px-3 sm:pl-0 sm:pr-6", !expanded && "hover:bg-neutral-50")}>
-			<div className="w-full">
-				<div className="flex w-full items-start gap-x-3 py-3 sm:pl-[var(--reader-name-indent,78px)]">
-					{/* A div, because a button cannot contain the details chevron. */}
-					<div
-						role="button"
-						tabIndex={0}
-						onKeyDown={(event) => {
-							if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
-							event.preventDefault();
-							event.currentTarget.click();
-						}}
-						onClick={() => {
-							const shouldExpand = !locallyExpanded;
-							setLocallyExpanded(shouldExpand);
-							if (!shouldExpand || locallyRead || isPreviewMode()) return;
-							setLocallyRead(true);
-							void runSingleMessageAction(message.id, "read", { undo: false }).catch(() => setLocallyRead(false));
-						}}
-						aria-expanded={expanded}
-						className="flex min-w-0 flex-1 items-center gap-3 text-left cursor-pointer"
+		<article data-message-id={message.id} className="min-w-0">
+			{!expanded ? (
+				<div className="flex min-w-0 items-center gap-2.5 rounded-[10px] bg-field ps-2.5 pe-3 transition-colors hover:bg-field-hover max-md:ps-2 max-md:pe-2.5">
+					<button
+						type="button"
+						onClick={expand}
+						aria-expanded={false}
+						className="flex min-h-[52px] min-w-0 flex-1 items-center gap-2.5 py-2 text-left max-md:gap-2"
 					>
-						<ContactAvatar
-							mailboxId={mailboxId}
-							address={message.fromAddr}
-							name={sender}
-							hasManagedAvatar={message.fromContactHasAvatar}
-							managedAvatarUrl={outbound && mailboxId ? `/api/mailboxes/${mailboxId}/avatar` : undefined}
-							className={cn("sm:-ml-12", expanded && "mt-1")}
-						/>
-						<span className="min-w-0 flex-1">
-							<div className="flex flex-col">
-								<span className={cn("truncate text-sm font-semibold mt-1", locallyRead || outbound ? "text-neutral-900" : "font-semibold text-neutral-900")}>
-									{sender}
-									{expanded && <span className="hidden sm:inline text-xs ml-1 opacity-50 font-normal">&lt;{senderEmail}&gt;</span>}
-								</span>
-								{expanded && (
-									<span className="flex min-w-0 items-center gap-1 text-xs font-normal text-neutral-500">
-										{recipients && <span className="truncate">{t("thread.to", { recipients })}</span>}
-										<MessageDetailsPopover message={message} open={detailsOpen} onOpenChange={setDetailsOpen} />
-									</span>
-								)}
-							</div>
-							{!expanded && (
-								<span className={clsx(!locallyRead ? "font-semibold" : "text-neutral-500", "block truncate text-[13px]")}>{message.snippet || t("thread.noPreview")}</span>
-							)}
-							<span className={clsx("flex items-center gap-2 text-xs sm:hidden", locallyRead ? "font-normal text-neutral-500" : "font-semibold text-neutral-700")}>
-								{attachments.length > 0 && <Paperclip className="h-3.5 w-3.5" aria-label={t("thread.attachmentCount", { count: attachments.length })} />}
-								{formatUserDate(message.createdAt, { month: "short", day: "2-digit", year: "numeric" })}
-							</span>
-							{!expanded && <SenderCheckBadge message={message} />}
+						<SenderAvatar name={sender} email={message.fromAddr} size={32} className="h-8 w-8" />
+						<span className="max-w-[34%] shrink-0 truncate text-[13.5px] font-semibold tracking-[-0.005em] text-fg max-md:max-w-[34%]">
+							{sender}
 						</span>
-					</div>
-					<span className={clsx(!locallyRead ? "font-semibold" : "", "shrink-0 items-center gap-2 text-xs mr-2 mt-2", "hidden sm:flex")}>
-						{attachments.length > 0 && <Paperclip className="h-3.5 w-3.5" aria-label={t("thread.attachmentCount", { count: attachments.length })} />}
-						{formatUserDate(message.createdAt, { month: "short", day: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" })}
-					</span>
-					<ThreadMessageActions
-						message={message}
-						mailboxId={mailboxId}
-						ownAddress={ownAddress}
-						ownAddresses={ownAddresses}
-						starOnly={!expanded}
-					/>
+						<span className="min-w-0 flex-1 truncate text-[13px] text-fg-muted">{preview}</span>
+						{!locallyRead && <span className="size-1.5 shrink-0 rounded-full bg-accent" aria-hidden="true" />}
+						<SenderCheckBadge message={message} />
+						{deliveryFailed && (
+							<span
+								className={cn(
+									"inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium",
+									deliveryUnconfirmed ? "bg-amber-100 text-amber-800" : "bg-red-100 text-red-800",
+								)}
+							>
+								<AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+								{t(deliveryUnconfirmed ? "message.delivery.unknownTitle" : "message.delivery.failedTitle")}
+							</span>
+						)}
+						{attachments.length > 0 && (
+							<Paperclip className="hidden size-3.5 shrink-0 text-fg-muted sm:block" aria-label={t("thread.attachmentCount", { count: attachments.length })} />
+						)}
+						<span className="shrink-0 text-xs font-medium tabular-nums text-fg-muted max-md:hidden">{timestamp}</span>
+						<ChevronDown className="size-4 shrink-0 text-fg-muted" aria-hidden="true" />
+					</button>
 				</div>
-				{outbound && (message.status === "failed" || message.deliveryFailure) && (
-					<FailedDelivery messageId={message.id} failure={message.deliveryFailure} className="mb-3 sm:ml-8" />
-				)}
-				{expanded && (
+			) : (
+				<div className="rounded-[10px] bg-field px-3.5 pb-4 pt-3 max-md:px-3 max-md:pb-4 max-md:pt-3">
+					<div className="flex items-start gap-2.5">
+						<SenderAvatar name={sender} email={message.fromAddr} size={32} className="h-8 w-8" />
+						<div className="min-w-0 flex-1">
+							<div className="flex min-w-0 items-baseline justify-between gap-3">
+								<span className="truncate text-[13.5px] font-semibold tracking-[-0.005em] text-fg">
+									{sender}
+									<span className="ms-1 hidden text-xs font-normal text-fg-muted sm:inline">&lt;{senderEmail}&gt;</span>
+								</span>
+								<span className="shrink-0 text-xs font-medium tabular-nums text-fg-muted">{timestamp}</span>
+							</div>
+							<div className="mt-0.5 flex min-w-0 items-center gap-1 text-[12.5px] leading-[18px] text-fg-muted">
+								{recipients && <span className="truncate">{t("thread.to", { recipients })}</span>}
+								<MessageDetailsPopover message={message} open={detailsOpen} onOpenChange={setDetailsOpen} />
+							</div>
+						</div>
+						<ThreadMessageActions
+							message={message}
+							mailboxId={mailboxId}
+							ownAddress={ownAddress}
+							ownAddresses={ownAddresses}
+						/>
+						<button
+							type="button"
+							onClick={expand}
+							aria-expanded={true}
+							aria-label={collapseLabel}
+							title={collapseLabel}
+							className="-me-1 -mt-1 grid size-7 shrink-0 place-items-center rounded-lg text-fg-muted transition-colors hover:bg-field-hover hover:text-fg max-md:size-10"
+						>
+							<ChevronUp size={16} aria-hidden="true" />
+						</button>
+					</div>
+					{outbound && (message.status === "failed" || message.deliveryFailure) && (
+						<FailedDelivery messageId={message.id} failure={message.deliveryFailure} className="mt-3" />
+					)}
 					<SenderCheckNotice
 						message={message}
 						detailsOpen={detailsOpen}
 						onViewDetails={() => setDetailsOpen((open) => !open)}
-						className="mb-3 sm:ml-[var(--reader-indent,30px)]"
+						className="mt-3"
 					/>
-				)}
-				{expanded && !body && (
-					<div className="px-4 py-3" aria-busy={!deferredBody.failed}>
-						{deferredBody.failed ? (
-							<Button type="button" variant="outline" size="sm" onClick={deferredBody.retry}>{t("webhooks.retry")}</Button>
-						) : <Skeleton className="h-4 w-full" aria-label={t("common.loading")} />}
-					</div>
-				)}
-				{expanded && body && (
-					<div className="pb-4 pt-2 sm:pl-[var(--reader-indent,30px)]">
-						<PluginSlot name="message.reader.panel" messageId={message.id} direction={outbound ? "outbound" : "inbound"} />
-						{outbound && message.status !== "draft" && <MessageFollowUpStatus messageId={message.id} />}
-						{body.html ? (
-							<EmailHtmlRenderer html={body.html} autoAllowRemote={remote.autoAllow} onAllowRemote={remote.allowSender} />
-						) : (
-							<pre className="whitespace-pre-wrap font-sans text-sm text-neutral-900">{body.text}</pre>
-						)}
-						{body.quotedHtml && <QuotedEmailToggle html={body.quotedHtml} autoAllowRemote={remote.autoAllow} onAllowRemote={remote.allowSender} />}
-						{attachments.length > 0 && (
-							<ul className="mt-4 flex flex-wrap gap-2">
-								{attachments.map((attachment) => (
-									<li key={attachment.id}>
-										<a
-											href={`/api/messages/${message.id}/attachments/${attachment.id}`}
-											className="inline-flex items-center gap-1.5 rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs text-neutral-700 hover:bg-neutral-50"
-										>
-											<Paperclip className="h-3 w-3" />
-											<span className="max-w-48 truncate">{attachment.filename}</span>
-										</a>
-									</li>
-								))}
-							</ul>
-						)}
-					</div>
-				)}
-			</div>
+					{!body && (
+						<div className="mt-3 py-1" aria-busy={!deferredBody.failed}>
+							{deferredBody.failed ? (
+								<button type="button" className="rounded-lg px-2 py-1 text-xs font-medium text-accent hover:bg-accent-selected" onClick={deferredBody.retry}>
+									{t("webhooks.retry")}
+								</button>
+							) : (
+								<div className="space-y-2">
+									<Skeleton className="h-3.5 w-full" aria-label={t("common.loading")} />
+									<Skeleton className="h-3.5 w-4/5" />
+								</div>
+							)}
+						</div>
+					)}
+					{body && (
+						<div className="mt-3">
+							<PluginSlot name="message.reader.panel" messageId={message.id} direction={outbound ? "outbound" : "inbound"} />
+							{outbound && message.status !== "draft" && <MessageFollowUpStatus messageId={message.id} />}
+							{body.html ? (
+								<EmailHtmlRenderer html={body.html} autoAllowRemote={remote.autoAllow} onAllowRemote={remote.allowSender} />
+							) : (
+								<div dir="auto" className="max-w-full whitespace-pre-wrap break-words text-[15px] leading-[1.62] tracking-[-0.002em] text-fg max-md:text-[16px] max-md:leading-[1.65]">
+									{body.text}
+								</div>
+							)}
+							{body.quotedHtml && <QuotedEmailToggle html={body.quotedHtml} autoAllowRemote={remote.autoAllow} onAllowRemote={remote.allowSender} />}
+							{attachments.length > 0 && (
+								<ul className="mt-4 flex flex-wrap gap-2">
+									{attachments.map((attachment) => (
+										<li key={attachment.id}>
+											<a
+												href={getAttachmentFileUrl(message.id, attachment.id, "download")}
+												onClick={(event) => {
+													if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+													event.preventDefault();
+													void downloadAttachment(attachment);
+												}}
+												className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-surface px-2.5 py-1.5 text-xs text-fg-secondary transition-colors hover:text-fg"
+											>
+												<Paperclip className="size-3 shrink-0" aria-hidden="true" />
+												<span className="max-w-56 truncate">{attachment.filename}</span>
+											</a>
+										</li>
+									))}
+								</ul>
+							)}
+						</div>
+					)}
+				</div>
+			)}
+			{previewAttachment && (
+				<MessageAttachmentViewer
+					attachment={previewAttachment}
+					messageId={message.id}
+					open
+					onOpenChange={(nextOpen) => { if (!nextOpen) setPreviewAttachment(null); }}
+				/>
+			)}
 		</article>
 	);
 }

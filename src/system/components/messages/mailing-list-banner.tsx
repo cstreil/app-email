@@ -2,7 +2,6 @@
 
 import { Mail, X } from "@mailflare/plugin-sdk/host/components/icons";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
-import { Button } from "@mailflare/plugin-sdk/host/components/ui/button";
 import { MessageUnsubscribeButton } from "./unsubscribe-button";
 
 /**
@@ -13,20 +12,18 @@ import { MessageUnsubscribeButton } from "./unsubscribe-button";
 export function MailingListBanner({ messageId, onDismiss }: { messageId: string; onDismiss: () => void }) {
 	const { t } = useLanguage();
 	return (
-		<div className="mx-4 mb-3 flex items-center gap-3 rounded-lg border border-neutral-200 bg-neutral-100 px-4 py-2.5 text-sm text-neutral-700 sm:mx-0 sm:ml-[var(--reader-indent,30px)]">
-			<Mail className="h-4 w-4 shrink-0 text-neutral-500" aria-hidden="true" />
+		<div className="mb-3 flex items-center gap-2.5 rounded-[10px] bg-field px-3.5 py-2.5 text-[13px] text-fg-secondary">
+			<Mail className="size-4 shrink-0 text-fg-muted" aria-hidden="true" />
 			<span className="min-w-0 flex-1">{t("message.mailingListNotice")}</span>
 			<MessageUnsubscribeButton messageId={messageId} variant="row" />
-			<Button
+			<button
 				type="button"
 				aria-label={t("navigation.close")}
 				onClick={onDismiss}
-				variant="round"
-				size="round"
-				className="text-neutral-500 before:bg-neutral-200 hover:text-neutral-700"
+				className="grid size-8 shrink-0 place-items-center rounded-lg text-fg-muted transition-colors hover:bg-field-hover hover:text-fg"
 			>
-				<X className="h-4 w-4" aria-hidden="true" />
-			</Button>
+				<X className="size-3.5" aria-hidden="true" />
+			</button>
 		</div>
 	);
 }

@@ -137,7 +137,7 @@ export function MessageDetailsPopover({ message, open, onOpenChange }: MessageDe
 				<DropdownMenu.Trigger
 					aria-label={t("message.details")}
 					title={t("message.details")}
-					className="flex h-4 w-4 cursor-pointer items-center justify-center rounded text-neutral-500 hover:bg-neutral-200/70 hover:text-neutral-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
+					className="flex size-5 cursor-pointer items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-field hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
 				>
 					<ChevronDown size={12} weight="bold" strokeWidth={6} aria-hidden="true" />
 				</DropdownMenu.Trigger>
@@ -146,12 +146,12 @@ export function MessageDetailsPopover({ message, open, onOpenChange }: MessageDe
 						align="start"
 						sideOffset={4}
 						collisionPadding={8}
-						className="z-[130] max-h-[var(--radix-dropdown-menu-content-available-height)] w-[min(30rem,calc(100vw-1rem))] cursor-auto overflow-y-auto rounded-lg border border-neutral-200 bg-white p-4 text-xs font-normal shadow-lg"
+						className="z-[130] max-h-[var(--radix-dropdown-menu-content-available-height)] w-[min(30rem,calc(100vw-1rem))] cursor-auto overflow-y-auto rounded-panel border border-line bg-surface p-4 text-xs font-normal shadow-flyout"
 					>
 						<MessageDetails message={message} />
 						<DropdownMenu.Item
 							onSelect={() => setSourceOpen(true)}
-							className="mt-3 ml-[96px] inline-flex cursor-pointer items-center gap-1.5 rounded text-blue-600 outline-none data-[highlighted]:underline"
+							className="mt-3 ms-[96px] inline-flex cursor-pointer items-center gap-1.5 rounded text-accent outline-none data-[highlighted]:underline"
 						>
 							<ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
 							{t("message.showOriginal")}

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, notInArray, or } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { AppDatabase } from "@mailflare/plugin-sdk/host/db";
 import { scheduledMessageCondition } from "@mailflare/plugin-sdk/host/lib/email/scheduled";
@@ -10,6 +10,8 @@ import { getCurrentUser } from "@mailflare/plugin-sdk/host/lib/auth/cookies";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { categoryScopeCondition } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
 import { hasLabelId, inLabelView } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
+import { buildSearchConditions } from "@mailflare/plugin-sdk/host/lib/search/conditions";
+import { getRequestTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { getMailboxAccessLevel, listAccessibleMailboxIds } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 import { scopeUnifiedMailboxes } from "@mailflare/plugin-sdk/host/lib/plugins/host";
 import type { MessageFolder } from "@mailflare/plugin-sdk/host/hooks/types";
@@ -34,7 +36,14 @@ async function getHandler(request: Request) {
 	const labelId = params.get("labelId");
 	const grouped = params.get("group") === "thread";
 	const around = params.get("around");
+	const query = params.get("q")?.trim();
+	const title = params.get("title")?.trim();
+	const read = params.get("read");
+	const starred = params.get("starred");
+	const listFilter = params.get("filter");
 	const windowSize = Math.min(Math.max(Number(params.get("limit") ?? 250) || 250, 25), 1000);
+	// Messages read since the unread-filtered list loaded stay in it until the filter changes; older clients send none.
+	const keepIds = [...new Set((params.get("keep") ?? "").split(",").map((id) => id.trim()).filter(Boolean))].slice(-40);
 	if (folder === "promotions" && folderId) return NextResponse.json({ error: "Invalid folder" }, { status: 400 });
 	const db = getDb(env);
 	const conditions: SQL[] = [];
@@ -88,8 +97,23 @@ async function getHandler(request: Request) {
 		conditions.push(eq(messages.status, folder));
 	}
 	if (folderId) conditions.push(eq(messages.folderId, folderId));
+	// Keep previous/next inside the filtered list: same filter and search conditions as the list route.
+	if (starred === "true" && folder !== "starred") {
+		conditions.push(eq(messages.starred, true));
+		conditions.push(notInArray(messages.status, ["trash", "spam"]));
+	}
+	if (listFilter === "unread" || read === "unread") {
+		conditions.push(keepIds.length > 0
+			? or(eq(messages.read, false), inArray(messages.id, keepIds))!
+			: eq(messages.read, false));
+	}
+	if (listFilter === "read" || read === "read") conditions.push(eq(messages.read, true));
+	if (listFilter === "starred") conditions.push(eq(messages.starred, true));
+	if (query || title) {
+		conditions.push(...buildSearchConditions(title ? `${query ?? ""} subject:"${title}"` : query ?? "", getRequestTimeZone(request, user.timeZone)));
+	}
 
-	const { rows, hasNewer, hasOlder } = await loadNavigationRows(db, conditions, around, windowSize);
+	const { rows, hasNewer, hasOlder, total, position } = await loadNavigationRows(db, conditions, around, grouped, windowSize);
 
 	const entries: MessageNavigationEntry[] = [];
 	if (grouped) {
@@ -110,7 +134,7 @@ async function getHandler(request: Request) {
 		}
 	}
 
-	return NextResponse.json({ messages: entries, hasNewer, hasOlder });
+	return NextResponse.json({ messages: entries, hasNewer, hasOlder, total, position });
 }
 
 const NAV_COLUMNS = {
@@ -131,24 +155,32 @@ type NavigationRows = {
 	rows: NavigationRow[];
 	hasNewer: boolean;
 	hasOlder: boolean;
+	total: number;
+	/** 1-based position of the `around` entry in the whole list. */
+	position?: number;
 };
 
 async function loadNavigationRows(
 	db: AppDatabase,
 	conditions: SQL[],
 	around: string | null,
+	grouped: boolean,
 	windowSize: number,
 ): Promise<NavigationRows> {
 	const base = and(...conditions);
-	const fullList = async (): Promise<NavigationRows> => ({
-		rows: await db
+	// Conversation rows count once per thread; single rows count once per message.
+	const entriesCount = grouped
+		? sql<number>`count(distinct coalesce(${messages.threadId}, ${messages.id}))`
+		: count();
+	const fullList = async (): Promise<NavigationRows> => {
+		const rows = await db
 			.select(NAV_COLUMNS)
 			.from(messages)
 			.where(base)
-			.orderBy(desc(messages.createdAt), desc(messages.id)),
-		hasNewer: false,
-		hasOlder: false,
-	});
+			.orderBy(desc(messages.createdAt), desc(messages.id));
+		const total = grouped ? new Set(rows.map((row) => row.threadId ?? row.id)).size : rows.length;
+		return { rows, hasNewer: false, hasOlder: false, total };
+	};
 	if (!around) return fullList();
 
 	const [anchor] = await db
@@ -166,7 +198,7 @@ async function loadNavigationRows(
 		lt(messages.createdAt, anchor.createdAt),
 		and(eq(messages.createdAt, anchor.createdAt), lte(messages.id, anchor.id)),
 	)!;
-	const [newerRows, olderRows] = await Promise.all([
+	const [newerRows, olderRows, totalRows, newerCountRows] = await Promise.all([
 		db.select(NAV_COLUMNS).from(messages)
 			.where(and(base, newer))
 			.orderBy(asc(messages.createdAt), asc(messages.id))
@@ -175,16 +207,22 @@ async function loadNavigationRows(
 			.where(and(base, olderOrAnchor))
 			.orderBy(desc(messages.createdAt), desc(messages.id))
 			.limit(windowSize + 2),
+		db.select({ total: entriesCount }).from(messages).where(base),
+		db.select({ total: entriesCount }).from(messages).where(and(base, newer)),
 	]);
 	const hasNewer = newerRows.length > windowSize;
 	const hasOlder = olderRows.length > windowSize + 1;
 	const nearerNewer = hasNewer ? newerRows.slice(0, windowSize) : newerRows;
 	const nearerOlder = hasOlder ? olderRows.slice(0, windowSize + 1) : olderRows;
+	const total = Number(totalRows[0]?.total ?? 0);
+	const position = Number(newerCountRows[0]?.total ?? 0) + 1;
 	// Newest-first: newer rows reversed, the anchor, then older rows.
 	return {
 		rows: [...nearerNewer.reverse(), ...nearerOlder],
 		hasNewer,
 		hasOlder,
+		total,
+		position,
 	};
 }
 

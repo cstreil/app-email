@@ -62,10 +62,16 @@ const BLOCKING_OVERLAY_SELECTOR = [
 	'[aria-modal="true"]',
 	"dialog[open]",
 	".dialog-overlay",
-	'[data-mobile-menu][aria-expanded="true"]',
 ].join(", ");
 const COMPOSE_SELECTOR = "[data-compose-surface]";
 const INTERACTION_SELECTOR = `${BLOCKING_OVERLAY_SELECTOR}, #main-content[inert], #main-content[aria-hidden="true"]`;
+
+/** Only the phone drawer is modal; the desktop menu button also carries aria-expanded while the navigation is open. */
+function hasOpenMobileMenu() {
+	if (typeof window === "undefined") return false;
+	if (typeof window.matchMedia === "function" && !window.matchMedia("(max-width: 767px)").matches) return false;
+	return !!document.querySelector('[data-mobile-menu][aria-expanded="true"]');
+}
 
 /** A modal or mobile sidebar owns focus and must not be bypassed by toast cleanup. */
 function hasBlockingOverlay() {
@@ -76,7 +82,7 @@ function hasBlockingOverlay() {
 /** A modal, mobile sidebar, assistant full-size view or hidden main surface owns interaction. */
 function hasInteractionHold() {
 	if (typeof document === "undefined") return false;
-	return !!document.querySelector(INTERACTION_SELECTOR);
+	return hasOpenMobileMenu() || !!document.querySelector(INTERACTION_SELECTOR);
 }
 
 function hasComposeSurface() {
@@ -322,9 +328,9 @@ export function UndoToasts() {
 						}
 					}}
 					className={cn(
-						"pointer-events-none fixed z-30 flex max-h-[calc(100dvh-6rem)] w-[calc(100vw-3rem)] flex-col gap-2 overflow-y-auto overscroll-contain rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/60",
-						"inset-x-6 top-[max(0.75rem,env(safe-area-inset-top,0px))] max-md:z-[500]",
-						"md:top-auto md:bottom-6 md:w-[min(24rem,calc(100vw-3rem))] md:[inset-inline-end:auto] md:[inset-inline-start:1.5rem]",
+						"pointer-events-none fixed z-[120] flex max-h-[calc(100dvh-8rem)] w-[calc(100vw-24px)] max-w-[26rem] flex-col gap-2 overflow-y-auto overscroll-contain focus-visible:outline-none",
+						"inset-x-0 bottom-[calc(var(--app-bar-height,0px)+env(safe-area-inset-bottom,0px)+16px)] mx-auto max-md:z-[500]",
+						"md:bottom-6 md:mx-0 md:max-h-[calc(100dvh-6rem)] md:w-[min(26rem,calc(100vw-3rem))] md:[inset-inline-end:auto] md:[inset-inline-start:calc(var(--app-rail-width,0px)+1.5rem)]",
 					)}
 				>
 					{toasts.map((entry) => {
@@ -353,24 +359,23 @@ export function UndoToasts() {
 								onPointerEnter={() => pauseUndoToast(entry.id, "hover")}
 								onPointerLeave={() => resumeUndoToast(entry.id, "hover")}
 								className={cn(
-									"flex items-start gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-white shadow-lg ring-1 ring-black/10 backdrop-blur-sm",
-									"pointer-events-auto focus-within:ring-2 focus-within:ring-white/80",
-									failed ? "bg-red-700" : partial ? "bg-amber-800 dark:bg-amber-200" : "bg-neutral-900/95 dark:bg-neutral-200/95",
+									"pointer-events-auto flex min-h-12 items-start gap-4 rounded-xl bg-surface py-2 pe-1.5 ps-[18px] text-[13.5px] font-medium tracking-[-0.003em] text-fg shadow-toast focus-within:ring-2 focus-within:ring-focus",
+									failed ? "text-danger-strong" : partial ? "text-warning" : "",
 									interactionHeld && "pointer-events-none",
 								)}
 							>
 								<div id={messageId} className="min-w-0 flex-1 py-0.5">
 									<p className="break-words">{mainText}</p>
 									{entry.context && !failed && !partial && (
-										<p className="mt-0.5 break-words text-xs font-normal text-white/80">{entry.context}</p>
+										<p className="mt-0.5 break-words text-xs font-normal text-fg-muted">{entry.context}</p>
 									)}
 									{failed && entry.failure && (
-										<p className="mt-0.5 text-xs font-normal text-white/85">
+										<p className="mt-0.5 text-xs font-normal text-fg-muted">
 											{t(FAILURE_LABELS[entry.failure.kind])}
 										</p>
 									)}
 									{partial && (
-										<p className="mt-0.5 text-xs font-normal text-white/85">{label}</p>
+										<p className="mt-0.5 text-xs font-normal text-fg-muted">{label}</p>
 									)}
 								</div>
 								{primary && (
@@ -380,8 +385,8 @@ export function UndoToasts() {
 										aria-disabled={undoing || undefined}
 										aria-describedby={messageId}
 										className={cn(
-											"inline-flex min-h-6 shrink-0 items-center gap-1.5 rounded-md bg-white/20 px-2.5 py-1 font-semibold hover:bg-white/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-neutral-900",
-											undoing && "cursor-wait opacity-70 hover:bg-white/20",
+											"inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13.5px] font-semibold text-accent transition-colors hover:bg-accent-selected focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus max-md:min-h-11",
+											undoing && "cursor-wait opacity-70",
 										)}
 									>
 										{undoing && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
@@ -395,7 +400,7 @@ export function UndoToasts() {
 										aria-label={t("undo.hidePending")}
 										title={t("undo.hidePending")}
 										aria-describedby={messageId}
-										className="-m-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-base leading-none text-white/75 hover:bg-white/15 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-neutral-900"
+										className="-me-0.5 inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-base leading-none text-fg-muted transition-colors hover:bg-field hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus max-md:size-11"
 									>
 										<span aria-hidden="true">×</span>
 									</button>
@@ -406,7 +411,7 @@ export function UndoToasts() {
 										data-undo-dismiss
 										aria-label={t("undo.dismiss")}
 										aria-describedby={messageId}
-										className="-m-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-base leading-none text-white/75 hover:bg-white/15 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-neutral-900"
+										className="-me-0.5 inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-base leading-none text-fg-muted transition-colors hover:bg-field hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus max-md:size-11"
 									>
 										<span aria-hidden="true">×</span>
 									</button>

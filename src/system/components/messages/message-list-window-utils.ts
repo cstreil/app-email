@@ -1,5 +1,5 @@
 /** Rough height of a split-view row, used until a page has been measured. */
-export const ESTIMATED_ROW_HEIGHT = 86;
+export const ESTIMATED_ROW_HEIGHT = 80;
 /** Pages kept loaded on each side of the ones near the viewport. */
 const OVERSCAN_PAGES = 2;
 

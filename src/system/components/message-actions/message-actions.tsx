@@ -1,9 +1,9 @@
 "use client";
 
-import { createElement, useCallback, useMemo, useState } from "react";
-import { confirmDestructive, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, Toolbar, ToolbarOverflow, type ToolbarAction } from "@mailflare/plugin-sdk/host/design-system";
+import { createElement, forwardRef, useCallback, useMemo, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { confirmDestructive, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger, Tooltip } from "@mailflare/plugin-sdk/host/design-system";
 import { usePathname, useRouter } from "next/navigation";
-import { Archive, ArchiveRestore, Ban, BellOff, Clock, FileCode2, FolderMove, Inbox, Mail, MailOpen, Note, ShieldAlert, ShieldCheck, Tag, Trash2 } from "@mailflare/plugin-sdk/host/components/icons";
+import { Archive, ArchiveRestore, Ban, BellOff, Clock, FileCode2, FolderMove, Inbox, Mail, MailOpen, MoreHorizontal, Note, ShieldAlert, ShieldCheck, Tag, Trash2 } from "@mailflare/plugin-sdk/host/components/icons";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
 import { useSelectedMailbox } from "@mailflare/plugin-sdk/host/components/mailbox-provider";
 import { useMessageCounts } from "@mailflare/plugin-sdk/host/hooks/use-message-counts";
@@ -23,6 +23,7 @@ import type { BulkMessageAction } from "@mailflare/plugin-sdk/host/app/api/messa
 import type { MessageActionsProps } from "@mailflare/plugin-sdk/host/components/message-actions/types";
 import { useReplyActions } from "./use-reply-actions";
 import { getPermanentDeleteConfirmText, PartialDeleteError, supportsPermanentDelete } from "@mailflare/plugin-sdk/host/lib/messages/permanent-delete-utils";
+import { cn } from "@mailflare/plugin-sdk/host/lib/utils";
 import {
 	confirmTrashWithoutUnsubscribe,
 	blockMessageContact,
@@ -36,6 +37,37 @@ import {
 	openUnsubscribeUrl,
 	runSingleMessageAction,
 } from "@mailflare/plugin-sdk/host/components/message-actions/utils";
+
+const BAR_BUTTON_CLASS =
+	"grid size-9 shrink-0 place-items-center rounded-[9px] text-fg-secondary transition-colors hover:bg-surface-muted hover:text-fg disabled:pointer-events-none disabled:opacity-40 max-md:size-11 max-md:rounded-[10px]";
+
+type BarButtonProps = {
+	label: string;
+	tooltip?: string;
+	children: ReactNode;
+	active?: boolean;
+} & Omit<ButtonHTMLAttributes<HTMLButtonElement>, "children">;
+
+/** A 36 px (44 px on phones) icon button of the reader bar. */
+const BarButton = forwardRef<HTMLButtonElement, BarButtonProps>(function BarButton(
+	{ label, tooltip, children, active, className, type = "button", ...props },
+	ref,
+) {
+	return (
+		<Tooltip label={tooltip ?? label}>
+			<button
+				ref={ref}
+				type={type}
+				aria-label={label}
+				title={label}
+				className={cn(BAR_BUTTON_CLASS, active && "bg-accent-surface text-fg", className)}
+				{...props}
+			>
+				{children}
+			</button>
+		</Tooltip>
+	);
+});
 
 export function MessageActions({
 	messageId,
@@ -58,7 +90,7 @@ export function MessageActions({
 	const { t } = useLanguage();
 	const router = useRouter();
 	const { showNotice } = useCompose();
-	const { backHref: listHref, singleColumn } = useMessageListVisibility();
+	const { backHref: listHref } = useMessageListVisibility();
 	const { shortcutsEnabled } = useShortcuts();
 	const autoAdvance = useAutoAdvance(messageId);
 	const notes = useConversationNotes();
@@ -72,6 +104,7 @@ export function MessageActions({
 	const [sourceOpen, setSourceOpen] = useState(false);
 	const [snoozeOpen, setSnoozeOpen] = useState(false);
 	const [labelsOpen, setLabelsOpen] = useState(false);
+	const [menuOpen, setMenuOpen] = useState(false);
 
 	const runAction = useCallback(async (action: BulkMessageAction, options: { undo?: boolean } = {}) => {
 		setPendingAction(action);
@@ -288,166 +321,144 @@ export function MessageActions({
 	const disabled = pendingAction !== null || replyPending;
 	const markAction: BulkMessageAction = read ? "unread" : "read";
 	const moveActions = getMoveMessageActions(status, direction);
-
-	// The row keeps a priority order and lets the width decide where the menu
-	// starts: whatever does not fit is rendered in the overflow menu instead.
-	const inlineActions: ToolbarAction[] = [];
 	const archiveAction = status === "archived"
 		? direction === "inbound"
 			? { action: "inbox" as const, label: t("common.unarchive"), Icon: ArchiveRestore }
 			: null
 		: { action: "archive" as const, label: t("common.archive"), Icon: Archive };
-	if (archiveAction) {
-		inlineActions.push({
-			id: archiveAction.action === "inbox" ? "unarchive" : "archive",
-			label: archiveAction.label,
-			hint: archiveAction.action === "archive" ? t("actions.archiveHint") : undefined,
-			icon: <archiveAction.Icon size={toolbarIconSize} />,
-			onSelect: () => void runAction(archiveAction.action),
-			group: "primary",
-		});
-	}
-	if (direction === "inbound") {
-		inlineActions.push(status === "spam"
-			? {
-				id: "notSpam",
-				label: t("common.notSpam"),
-				icon: <ShieldCheck size={toolbarIconSize} />,
-				onSelect: () => void runAction("inbox"),
-				group: "primary",
-			}
-			: {
-				id: "spam",
-				label: t("common.reportSpam"),
-				hint: t("actions.reportSpamHint"),
-				icon: <ShieldAlert size={toolbarIconSize} />,
-				onSelect: () => void runAction("spam"),
-				group: "primary",
-			});
-	}
-	inlineActions.push({
-		id: canDeleteForever ? "deleteForever" : "trash",
-		label: trashLabel,
-		hint: canDeleteForever ? undefined : t("actions.moveToTrashHint"),
-		icon: <Trash2 size={toolbarIconSize} />,
-		onSelect: onTrashClick,
-		group: "primary",
-		destructive: canDeleteForever,
-	});
-	inlineActions.push({
-		id: "move",
-		menuEnd: true,
-		label: t("common.moveTo"),
-		icon: <FolderMove size={toolbarIconSize} />,
-		onSelect: () => {},
-		menu: moveActions.map((item) => (
-			<DropdownMenuItem key={item.action} icon={createElement(item.icon, { size: iconSize })} onSelect={() => void runAction(item.action)}>
-				{t(item.labelKey)}
-			</DropdownMenuItem>
-		)),
-		group: "secondary",
-	});
-	inlineActions.push({
-		id: markAction,
-		label: read ? t("common.markUnread") : t("common.markRead"),
-		icon: read ? <Mail size={toolbarIconSize} /> : <MailOpen size={toolbarIconSize} />,
-		onSelect: () => void runAction(markAction),
-		group: "secondary",
-	});
-	// With the reader alone, folders live in the menu.
-	if (mailboxId && !singleColumn) {
-		inlineActions.push({
-			id: "labels",
-			menuEnd: true,
-			label: t("navigation.folders"),
-			icon: <Tag size={toolbarIconSize} />,
-			onSelect: () => setLabelsOpen(true),
-			submenu: <MessageLabelsMenu messageId={messageId} mailboxId={mailboxId} onManage={() => setLabelsOpen(true)} />,
-			group: "secondary",
-		});
-	}
-	if (notes) {
-		const noteCount = notes.total;
-		inlineActions.push({
-			id: "notes",
-			label: noteCount > 0 ? t("note.count", { count: noteCount }) : t("note.add"),
-			icon: <Note size={toolbarIconSize} />,
-			count: noteCount,
-			onSelect: () => (notes.open ? notes.setOpen(false) : notes.startNote()),
-			group: "secondary",
-		});
-	}
+	const errorText = error ?? replyError;
+	const noteCount = notes?.total ?? 0;
 
 	return (
-		<Toolbar aria-label={t("toolbar.messageActions")} className={singleColumn ? "ml-4.5 flex-1 text-fg md:ml-0" : "ml-4.5 flex-1 text-fg"}>
-			{(error ?? replyError) && <span role="alert" className="text-xs text-danger">{error ?? replyError}</span>}
-			<ToolbarOverflow
-				// Hints name keyboard shortcuts, so they show only while shortcuts are on.
-				actions={inlineActions.map((action) => ({ ...action, hint: shortcutsEnabled ? action.hint : undefined }))}
-				moreLabel={t("common.more")}
+		<>
+			{errorText && (
+				<span role="alert" className="hidden max-w-44 truncate text-xs text-danger sm:inline" title={errorText}>
+					{errorText}
+				</span>
+			)}
+			{archiveAction && (
+				<BarButton
+					label={archiveAction.label}
+					tooltip={shortcutsEnabled && archiveAction.action === "archive" ? t("actions.archiveHint") : undefined}
+					disabled={disabled}
+					onClick={() => void runAction(archiveAction.action)}
+				>
+					<archiveAction.Icon size={20} />
+				</BarButton>
+			)}
+			<BarButton
+				label={trashLabel}
+				tooltip={shortcutsEnabled && !canDeleteForever ? t("actions.moveToTrashHint") : undefined}
 				disabled={disabled}
-				footer={mailboxId && singleColumn && (
-					<DropdownMenuSub>
-						<DropdownMenuSubTrigger icon={<Tag size={iconSize} />}>{t("navigation.folders")}</DropdownMenuSubTrigger>
-						<DropdownMenuSubContent variant="raised" className="w-56 text-fg">
-							<MessageLabelsMenu messageId={messageId} mailboxId={mailboxId} onManage={() => setLabelsOpen(true)} />
-						</DropdownMenuSubContent>
-					</DropdownMenuSub>
-				)}
+				onClick={onTrashClick}
 			>
-				{direction === "inbound" && status === "received" && (
-					<DropdownMenuItem icon={<Clock size={iconSize} />} onSelect={() => setSnoozeOpen(true)}>
-						{t("common.snooze")}
-					</DropdownMenuItem>
-				)}
-				{canMoveToCategory && (
-					<DropdownMenuItem
-						icon={categoryTarget === "inbox" ? <Inbox size={iconSize} /> : <Tag size={iconSize} />}
-						onSelect={() => void onMoveCategory()}
-					>
-						{categoryTarget === "inbox" ? t("promotions.move.toInbox") : t("promotions.move.toPromotions")}
-					</DropdownMenuItem>
-				)}
-				{direction === "inbound" && (
-					<>
+				<Trash2 size={20} />
+			</BarButton>
+			<BarButton
+				label={read ? t("common.markUnread") : t("common.markRead")}
+				disabled={disabled}
+				onClick={() => void runAction(markAction)}
+			>
+				{read ? <Mail size={20} /> : <MailOpen size={20} />}
+			</BarButton>
+			<DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+				<DropdownMenuTrigger asChild>
+					<BarButton label={t("common.moreActions")} active={menuOpen} disabled={disabled}>
+						<MoreHorizontal size={20} weight="bold" />
+					</BarButton>
+				</DropdownMenuTrigger>
+				<DropdownMenuContent align="start" variant="raised" className="w-56 text-fg">
+					{direction === "inbound" && (status === "spam"
+						? (
+							<DropdownMenuItem icon={<ShieldCheck size={18} />} onSelect={() => void runAction("inbox")}>
+								{t("common.notSpam")}
+							</DropdownMenuItem>
+						)
+						: (
+							<DropdownMenuItem icon={<ShieldAlert size={18} />} onSelect={() => void runAction("spam")}>
+								{t("common.reportSpam")}
+							</DropdownMenuItem>
+						))}
+					{moveActions.length > 0 && (
+						<DropdownMenuSub>
+							<DropdownMenuSubTrigger icon={<FolderMove size={18} />}>{t("common.moveTo")}</DropdownMenuSubTrigger>
+							<DropdownMenuSubContent variant="raised" className="w-56 text-fg">
+								{moveActions.map((item) => (
+									<DropdownMenuItem key={item.action} icon={createElement(item.icon, { size: 16 })} onSelect={() => void runAction(item.action)}>
+										{t(item.labelKey)}
+									</DropdownMenuItem>
+								))}
+							</DropdownMenuSubContent>
+						</DropdownMenuSub>
+					)}
+					{mailboxId && (
+						<DropdownMenuSub>
+							<DropdownMenuSubTrigger icon={<Tag size={18} />}>{t("navigation.folders")}</DropdownMenuSubTrigger>
+							<DropdownMenuSubContent variant="raised" className="w-56 text-fg">
+								<MessageLabelsMenu messageId={messageId} mailboxId={mailboxId} onManage={() => setLabelsOpen(true)} />
+							</DropdownMenuSubContent>
+						</DropdownMenuSub>
+					)}
+					{direction === "inbound" && status === "received" && (
+						<DropdownMenuItem icon={<Clock size={18} />} onSelect={() => setSnoozeOpen(true)}>
+							{t("common.snooze")}
+						</DropdownMenuItem>
+					)}
+					{notes && (
 						<DropdownMenuItem
-							icon={<BellOff size={iconSize} />}
-							disabled={!unsubscribeUrl && status === "trash"}
-							onSelect={() => void onUnsubscribe()}
+							icon={<Note size={18} />}
+							onSelect={() => (notes.open ? notes.setOpen(false) : notes.startNote())}
 						>
-							{t("actions.unsubscribe")}
+							{noteCount > 0 ? t("note.count", { count: noteCount }) : t("note.add")}
 						</DropdownMenuItem>
-						{unsubscribeUrl && (
+					)}
+					{canMoveToCategory && (
+						<DropdownMenuItem
+							icon={categoryTarget === "inbox" ? <Inbox size={18} /> : <Tag size={18} />}
+							onSelect={() => void onMoveCategory()}
+						>
+							{categoryTarget === "inbox" ? t("promotions.move.toInbox") : t("promotions.move.toPromotions")}
+						</DropdownMenuItem>
+					)}
+					{direction === "inbound" && (
+						<>
+							<DropdownMenuSeparator />
 							<DropdownMenuItem
-								icon={<Ban size={iconSize} />}
-								disabled={status === "trash" || status === "spam"}
-								onSelect={() => void onUnsubscribeDeleteAll()}
+								icon={<BellOff size={18} />}
+								disabled={!unsubscribeUrl && status === "trash"}
+								onSelect={() => void onUnsubscribe()}
 							>
-								{t("actions.unsubscribeDeleteAll")}
+								{t("actions.unsubscribe")}
 							</DropdownMenuItem>
-						)}
-						<DropdownMenuItem icon={<Ban size={iconSize} />} onSelect={() => void onBlockContact()}>
-							{t("message.blockContact")}
-						</DropdownMenuItem>
-						{canBlockSenderDomain(senderAddress) && (
-							<DropdownMenuItem icon={<Ban size={iconSize} />} onSelect={() => void onBlockDomain()}>
-								{t("message.blockDomain")}
+							{unsubscribeUrl && (
+								<DropdownMenuItem
+									icon={<Ban size={18} />}
+									disabled={status === "trash" || status === "spam"}
+									onSelect={() => void onUnsubscribeDeleteAll()}
+								>
+									{t("actions.unsubscribeDeleteAll")}
+								</DropdownMenuItem>
+							)}
+							<DropdownMenuItem icon={<Ban size={18} />} onSelect={() => void onBlockContact()}>
+								{t("message.blockContact")}
 							</DropdownMenuItem>
-						)}
-						<DropdownMenuSeparator />
-					</>
-				)}
-				<DropdownMenuItem icon={<FileCode2 size={iconSize} />} onSelect={() => setSourceOpen(true)}>
-					{t("message.showOriginal")}
-				</DropdownMenuItem>
-			</ToolbarOverflow>
+							{canBlockSenderDomain(senderAddress) && (
+								<DropdownMenuItem icon={<Ban size={18} />} onSelect={() => void onBlockDomain()}>
+									{t("message.blockDomain")}
+								</DropdownMenuItem>
+							)}
+						</>
+					)}
+					<DropdownMenuSeparator />
+					<DropdownMenuItem icon={<FileCode2 size={18} />} onSelect={() => setSourceOpen(true)}>
+						{t("message.showOriginal")}
+					</DropdownMenuItem>
+				</DropdownMenuContent>
+			</DropdownMenu>
 
 			<MessageSourceDialog messageId={messageId} open={sourceOpen} onOpenChange={setSourceOpen} />
 			<MessageSnoozeDialog messageId={messageId} open={snoozeOpen} onOpenChange={setSnoozeOpen} />
 			{mailboxId && <MessageLabelsDialog messageId={messageId} mailboxId={mailboxId} open={labelsOpen} onOpenChange={setLabelsOpen} />}
-		</Toolbar>
+		</>
 	);
 }
-
-const iconSize = 16;
-const toolbarIconSize = 18;

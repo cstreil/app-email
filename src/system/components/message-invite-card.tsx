@@ -323,7 +323,7 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 		const answer = currentInvite.attendees?.[0];
 		const key = { ACCEPTED: "invite.reply.accepted", TENTATIVE: "invite.reply.tentative", DECLINED: "invite.reply.declined" }[answer?.status ?? ""];
 		return (
-			<section className={clsx("rounded-xl bg-canvas-hover p-4", className)}>
+			<section className={clsx("rounded-[10px] bg-field p-4", className)}>
 				<div className="flex items-start gap-3">
 					<CalendarDays className="mt-0.5 h-5 w-5 shrink-0 text-blue-600" />
 					<div className="min-w-0 flex-1">
@@ -363,14 +363,14 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 	const respond = (response: InviteResponse) => scheduleSend({ response, sendReply: readNotifyDefault(), note: "", counter: null });
 
 	return (
-		<section className={clsx("relative rounded-xl bg-canvas-hover p-4", className)}>
+		<section className={clsx("relative rounded-[10px] bg-field p-4", className)}>
 			{!cancelled && (
 				<div className="absolute right-2 top-2" ref={menuRef}>
 					<Button ref={overflowBtnRef} type="button" variant="round" size="round" aria-label={t("invite.moreOptions")} title={t("invite.moreOptions")} aria-haspopup="menu" aria-expanded={menuOpen} disabled={inFlight !== null} onClick={() => setMenuOpen((open) => !open)} className="text-neutral-600 before:hidden">
 						<MoreVerticalOutline size={14} weight="fill" aria-hidden="true" />
 					</Button>
 					{menuOpen && (
-						<div role="menu" className="absolute right-0 top-full z-10 mt-1 min-w-44 overflow-hidden rounded-xl border border-neutral-200 bg-white py-1 shadow-lg">
+						<div role="menu" className="absolute end-0 top-full z-10 mt-1 min-w-44 overflow-hidden rounded-panel border border-line bg-surface py-1 shadow-flyout">
 							<button ref={firstMenuItemRef} type="button" role="menuitem" onClick={openNoteDialog} className="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-neutral-800 hover:bg-neutral-100 focus:bg-neutral-100 focus:outline-none"><Note size={16} aria-hidden="true" />{t("invite.respondWithNote")}</button>
 							<button type="button" role="menuitem" onClick={openProposeDialog} className="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-neutral-800 hover:bg-neutral-100 focus:bg-neutral-100 focus:outline-none"><Clock1 size={16} aria-hidden="true" />{t("invite.proposeNewTime")}</button>
 						</div>
@@ -401,7 +401,7 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 					)}
 					<div className="mt-3 flex flex-wrap items-center gap-2">
 						{cancelled ? (
-							<Button size="sm" disabled={inFlight !== null || !eventId} onClick={() => scheduleSend({ response: "declined", sendReply: readNotifyDefault(), note: "", counter: null })} variant="outline" className="rounded-full border-0 bg-white px-4 text-neutral-700 hover:bg-neutral-50">{t("invite.removeFromCalendar")}</Button>
+							<Button size="sm" disabled={inFlight !== null || !eventId} onClick={() => scheduleSend({ response: "declined", sendReply: readNotifyDefault(), note: "", counter: null })} variant="outline" className="rounded-full border-0 bg-surface px-4 text-fg-secondary hover:bg-surface-muted">{t("invite.removeFromCalendar")}</Button>
 						) : (
 							<>
 								{selectedResponse ? (
@@ -419,18 +419,18 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 											const selected = option.value === answered;
 											return (
 												<MessageActionMenuItem key={option.value} icon={option.icon} onSelect={() => { if (!selected) respond(option.value); }}>
-													<span aria-current={selected || undefined} className={clsx(selected && "font-semibold text-blue-700")}>{selected ? option.selectedLabel : option.label}</span>
+													<span aria-current={selected || undefined} className={clsx(selected && "font-semibold text-accent")}>{selected ? option.selectedLabel : option.label}</span>
 												</MessageActionMenuItem>
 											);
 										})}
 									</MessageActionMenu>
 								) : responses.map((option) => {
 									const primary = option.value === "accepted";
-									return <Button key={option.value} size="sm" disabled={inFlight !== null} onClick={() => respond(option.value)} variant={primary ? "default" : "outline"} className={clsx("rounded-full px-4", primary ? "text-white" : "border-0 bg-white text-neutral-700 hover:bg-neutral-50")}>{option.label}</Button>;
+									return <Button key={option.value} size="sm" disabled={inFlight !== null} onClick={() => respond(option.value)} variant={primary ? "default" : "outline"} className={clsx("rounded-full px-4", primary ? "text-white" : "border-0 bg-surface text-fg-secondary hover:bg-surface-muted")}>{option.label}</Button>;
 								})}
 							</>
 						)}
-						{eventId && answered !== "declined" && <a href={`/calendar?event=${eventId}`} className="ml-auto text-xs font-medium text-blue-700 hover:underline">{t("invite.viewOnCalendar")}</a>}
+						{eventId && answered !== "declined" && <a href={`/calendar?event=${eventId}`} className="ms-auto text-xs font-medium text-accent hover:underline">{t("invite.viewOnCalendar")}</a>}
 					</div>
 				</div>
 			</div>
@@ -445,7 +445,7 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 							const selected = dialogChoice === option;
 							const label = option === "accepted" ? t("invite.choice.yes") : option === "declined" ? t("invite.choice.no") : t("invite.maybe");
 							return (
-								<button key={option} type="button" aria-pressed={selected} onClick={() => setDialogChoice(option)} className={clsx("flex-1 px-3 py-2 text-sm", selected ? "bg-blue-600 font-semibold text-white" : "bg-white text-neutral-700 hover:bg-neutral-50")}>{label}</button>
+								<button key={option} type="button" aria-pressed={selected} onClick={() => setDialogChoice(option)} className={clsx("flex-1 px-3 py-2 text-sm", selected ? "bg-primary font-semibold text-white" : "bg-surface text-fg-secondary hover:bg-surface-muted")}>{label}</button>
 							);
 						})}
 					</div>
@@ -512,7 +512,7 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 
 function InviteCardSkeleton({ className }: { className?: string }) {
 	return (
-		<section aria-busy="true" className={clsx("rounded-xl bg-canvas-hover p-4", className)}>
+		<section aria-busy="true" className={clsx("rounded-[10px] bg-field p-4", className)}>
 			<div className="flex items-start gap-3">
 				<Skeleton className="mt-0.5 h-5 w-5 shrink-0 rounded-md" />
 				<div className="min-w-0 flex-1 space-y-2">

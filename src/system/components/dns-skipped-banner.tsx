@@ -6,7 +6,6 @@ import { AlertTriangle, ArrowRight } from "@mailflare/plugin-sdk/host/components
 import { authFetch } from "@mailflare/plugin-sdk/host/lib/auth/client";
 import { useCurrentUser } from "@mailflare/plugin-sdk/host/hooks/use-current-user";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
-import { Button } from "@mailflare/plugin-sdk/host/design-system";
 
 type CheckedDomain = { id: string; hostname: string; dnsSkipped?: boolean; dnsReady?: boolean | null; dnsCheckIgnored?: boolean };
 
@@ -58,16 +57,14 @@ export function DnsSkippedBanner() {
 	if (domains.length === 0) return null;
 
 	return (
-		<div role="status" className="mx-2 mb-2 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
-			<AlertTriangle className="h-4 w-4 shrink-0" />
-			<p className="min-w-0 flex-1">{t("dnsSkipped.warning", { domains: domains.map((domain) => domain.hostname).join(", ") })}</p>
+		<div role="status" className="mx-3 mb-2 flex items-center gap-2 rounded-xl bg-field px-3 py-1.5 text-xs text-fg-secondary md:mx-0 md:me-4 md:mb-2 md:px-4 md:text-[13px]">
+			<AlertTriangle className="h-4 w-4 shrink-0 text-warning" aria-hidden="true" />
+			<p className="min-w-0 flex-1 leading-[18px]">{t("dnsSkipped.warning", { domains: domains.map((domain) => domain.hostname).join(", ") })}</p>
 			{canManage && (
-				<Button asChild size="sm" variant="outline">
-					<Link href="/domains">
-						{t("dnsSkipped.review")}
-						<ArrowRight className="h-4 w-4 rtl:rotate-180" />
-					</Link>
-				</Button>
+				<Link href="/domains" className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 font-medium text-fg-secondary transition-colors hover:bg-surface-muted hover:text-fg">
+					{t("dnsSkipped.review")}
+					<ArrowRight className="h-3.5 w-3.5 rtl:rotate-180" aria-hidden="true" />
+				</Link>
 			)}
 		</div>
 	);

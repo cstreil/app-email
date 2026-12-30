@@ -6,7 +6,7 @@ import { useCompose } from "@mailflare/plugin-sdk/host/components/compose/compos
 import { MessageSourceDialog } from "./message-source-dialog";
 import { getOwnAddressForMessage } from "../../lib/email/reader/utils";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
-import { confirmDestructive, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger, Toolbar, ToolbarButton } from "@mailflare/plugin-sdk/host/design-system";
+import { confirmDestructive, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger, Tooltip } from "@mailflare/plugin-sdk/host/design-system";
 import {
 	blockMessageContact,
 	prepareForwardDraft,
@@ -24,6 +24,9 @@ import { toggleMessageStar } from "./message-list-row-actions-utils";
 import { useConversationNotes } from "./conversation-notes-slot";
 import type { ThreadMessageActionsProps } from "./thread-message-actions-types";
 import type { ReplyMode } from "@mailflare/plugin-sdk/host/components/message-actions/types";
+import { cn } from "@mailflare/plugin-sdk/host/lib/utils";
+
+const ACTION_BUTTON = "grid size-8 shrink-0 place-items-center rounded-lg text-fg-muted transition-colors hover:bg-field-hover hover:text-fg disabled:pointer-events-none disabled:opacity-40";
 
 export function ThreadMessageActions({
 	message,
@@ -147,76 +150,106 @@ export function ThreadMessageActions({
 	}
 
 	return (
-		<Toolbar aria-label={t("toolbar.messageActions")} className="gap-0.5">
-			{error && <span role="alert" className="mr-1 max-w-32 truncate text-xs text-danger" title={error}>{error}</span>}
+		<div role="group" aria-label={t("toolbar.messageActions")} className="flex shrink-0 items-center gap-0.5">
+			{error && <span role="alert" className="me-1 hidden max-w-32 truncate text-xs text-danger sm:inline" title={error}>{error}</span>}
 			{notes && noteCount > 0 && (
-				<ToolbarButton
-					label={t("note.count", { count: noteCount })}
-					className="w-auto px-2"
-					icon={<span className="flex items-center gap-1"><Note className="h-4 w-4" />{noteCount}</span>}
-					onClick={() => notes.setOpen(true)}
-				/>
+				<Tooltip label={t("note.count", { count: noteCount })}>
+					<button
+						type="button"
+						aria-label={t("note.count", { count: noteCount })}
+						onClick={() => notes.setOpen(true)}
+						className={cn(ACTION_BUTTON, "w-auto gap-1 px-1.5")}
+					>
+						<Note size={16} />
+						<span className="text-xs font-medium tabular-nums">{noteCount}</span>
+					</button>
+				</Tooltip>
 			)}
-			<ToolbarButton
-				label={starred ? t("message.removeStar") : t("message.star")}
-				aria-pressed={starred}
-				disabled={pending}
-				onClick={() => void onToggleStar()}
-				icon={<Star weight={starred ? "fill" : undefined} className={starred ? "h-4 w-4 text-amber-400" : "h-4 w-4"} />}
-			/>
+			<Tooltip label={starred ? t("message.removeStar") : t("message.star")}>
+				<button
+					type="button"
+					aria-label={starred ? t("message.removeStar") : t("message.star")}
+					aria-pressed={starred}
+					disabled={pending}
+					onClick={() => void onToggleStar()}
+					className={cn(ACTION_BUTTON, starred && "text-star hover:text-star")}
+				>
+					<Star size={18} weight={starred ? "fill" : undefined} />
+				</button>
+			</Tooltip>
 			{!starOnly && (
 				<>
-					<ToolbarButton label={t("message.reply")} disabled={pending} onClick={() => void onReply("reply")} icon={<Reply className="h-4 w-4" />} />
+					<Tooltip label={t("message.reply")}>
+						<button
+							type="button"
+							aria-label={t("message.reply")}
+							disabled={pending}
+							onClick={() => void onReply("reply")}
+							className={ACTION_BUTTON}
+						>
+							<Reply size={18} />
+						</button>
+					</Tooltip>
 					<DropdownMenu>
 						<DropdownMenuTrigger asChild>
-							<ToolbarButton label={t("common.more")} disabled={pending} icon={<MoreHorizontal weight="bold" className="h-5 w-5" />} />
+							<button
+								type="button"
+								aria-label={t("common.moreActions")}
+								title={t("common.moreActions")}
+								disabled={pending}
+								className={cn(ACTION_BUTTON, "data-[state=open]:bg-field-hover data-[state=open]:text-fg")}
+							>
+								<MoreHorizontal size={18} weight="bold" />
+							</button>
 						</DropdownMenuTrigger>
-						<DropdownMenuContent variant="raised">
+						<DropdownMenuContent variant="raised" align="end" className="w-56 text-fg">
 							{canReplyAll && (
-								<DropdownMenuItem icon={<ReplyAll className="h-4 w-4" />} onSelect={() => void onReply("replyAll")}>
+								<DropdownMenuItem icon={<ReplyAll size={16} />} onSelect={() => onReply("replyAll")}>
 									{t("message.replyAll")}
 								</DropdownMenuItem>
 							)}
-							<DropdownMenuItem icon={<Forward className="h-4 w-4" />} onSelect={() => void onForward()}>
+							<DropdownMenuItem icon={<Forward size={16} />} onSelect={onForward}>
 								{t("message.forward")}
 							</DropdownMenuItem>
-							<DropdownMenuItem icon={<FileCode2 className="h-4 w-4" />} onSelect={() => setSourceOpen(true)}>
+							<DropdownMenuItem icon={<FileCode2 size={16} />} onSelect={() => setSourceOpen(true)}>
 								{t("message.showOriginal")}
 							</DropdownMenuItem>
 							{notes && (
-								<DropdownMenuItem icon={<Note className="h-4 w-4" />} onSelect={() => notes.startNote(message.id)}>
+								<DropdownMenuItem icon={<Note size={16} />} onSelect={() => notes.startNote(message.id)}>
 									{t("note.add")}
 								</DropdownMenuItem>
 							)}
 							<DropdownMenuSeparator />
 							<DropdownMenuItem
-								icon={message.read ? <Mail className="h-4 w-4" /> : <MailOpen className="h-4 w-4" />}
+								icon={message.read ? <Mail size={16} /> : <MailOpen size={16} />}
 								onSelect={() => void onMessageAction(message.read ? "unread" : "read")}
 							>
 								{message.read ? t("common.markUnread") : t("common.markRead")}
 							</DropdownMenuItem>
-							<DropdownMenuSub>
-								<DropdownMenuSubTrigger icon={<FolderMove className="h-4 w-4" />}>{t("common.moveTo")}</DropdownMenuSubTrigger>
-								<DropdownMenuSubContent variant="raised" className="w-56">
-									{moveActions.map((item) => (
-										<DropdownMenuItem
-											key={item.action}
-											icon={createElement(item.icon, { size: 16 })}
-											onSelect={() => void onMessageAction(item.action)}
-										>
-											{t(item.labelKey)}
-										</DropdownMenuItem>
-									))}
-								</DropdownMenuSubContent>
-							</DropdownMenuSub>
+							{moveActions.length > 0 && (
+								<DropdownMenuSub>
+									<DropdownMenuSubTrigger icon={<FolderMove size={16} />}>{t("common.moveTo")}</DropdownMenuSubTrigger>
+									<DropdownMenuSubContent variant="raised" className="w-56 text-fg">
+										{moveActions.map((item) => (
+											<DropdownMenuItem
+												key={item.action}
+												icon={createElement(item.icon, { size: 16 })}
+												onSelect={() => void onMessageAction(item.action)}
+											>
+												{t(item.labelKey)}
+											</DropdownMenuItem>
+										))}
+									</DropdownMenuSubContent>
+								</DropdownMenuSub>
+							)}
 							{message.direction === "inbound" && mailboxId && (
 								<>
 									<DropdownMenuSeparator />
-									<DropdownMenuItem icon={<Ban className="h-4 w-4" />} onSelect={() => void onBlock()}>
+									<DropdownMenuItem icon={<Ban size={16} />} onSelect={() => void onBlock()}>
 										{t("message.blockContact")}
 									</DropdownMenuItem>
 									{canBlockSenderDomain(message.fromAddr) && (
-										<DropdownMenuItem icon={<Ban className="h-4 w-4" />} onSelect={() => void onBlockDomain()}>
+										<DropdownMenuItem icon={<Ban size={16} />} onSelect={() => void onBlockDomain()}>
 											{t("message.blockDomain")}
 										</DropdownMenuItem>
 									)}
@@ -227,6 +260,6 @@ export function ThreadMessageActions({
 					<MessageSourceDialog messageId={message.id} open={sourceOpen} onOpenChange={setSourceOpen} />
 				</>
 			)}
-		</Toolbar>
+		</div>
 	);
 }

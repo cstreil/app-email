@@ -1,6 +1,44 @@
 /** Left menu pages that show their own `in:` in the search box. The Inbox shows none. */
 const TABS = ["promotions", "starred", "snoozed", "sent", "scheduled", "drafts", "archived", "spam", "trash"];
 
+export type MailRouteScope = {
+	folder: "inbox" | "promotions" | "starred" | "snoozed" | "sent" | "scheduled" | "drafts" | "archived" | "spam" | "trash";
+	titleKey: string;
+	hrefPrefix: string;
+	folderId?: string;
+	labelId?: string;
+	anyFolder?: boolean;
+};
+
+const FOLDER_TITLES: Record<string, string> = {
+	inbox: "navigation.inbox",
+	promotions: "navigation.promotions",
+	starred: "navigation.starred",
+	snoozed: "navigation.snoozed",
+	sent: "navigation.sent",
+	scheduled: "navigation.scheduled",
+	drafts: "navigation.drafts",
+	archived: "navigation.archived",
+	spam: "navigation.spam",
+	trash: "navigation.trash",
+};
+
+/** The folder, label and address prefix of a mail route; shared by the header and the search panel. */
+export function mailRouteScope(pathname: string): MailRouteScope {
+	const [, first = "inbox", second = ""] = pathname.split("/");
+	if (first === "labels" || first === "folders") {
+		return {
+			folder: "inbox",
+			titleKey: "navigation.folders",
+			hrefPrefix: `/labels/${second}`,
+			labelId: second,
+			anyFolder: true,
+		};
+	}
+	const folder = (first in FOLDER_TITLES ? first : "inbox") as MailRouteScope["folder"];
+	return { folder, titleKey: FOLDER_TITLES[folder], hrefPrefix: `/${folder}` };
+}
+
 export function slugify(name: string): string {
 	return name.toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "");
 }

@@ -10,7 +10,6 @@ import { useMailSearch } from "@mailflare/plugin-sdk/host/components/mail-search
 import { useSelectedMailbox } from "@mailflare/plugin-sdk/host/components/mailbox-provider";
 import { readColumnWidth, readInitialColumnWidth, saveColumnWidth } from "@mailflare/plugin-sdk/host/components/column-width-preferences";
 import { ResizeHandle } from "@mailflare/plugin-sdk/host/components/ui/resize-handle";
-import { BulkMessageActionBar } from "./bulk-message-action-bar";
 import { EmptyMessagePane } from "./empty-message-pane";
 import { MessageFolderPage } from "./message-folder-page";
 import { ReaderHeaderEndContext, ReadingLayoutMenu } from "./reading-layout-menu";
@@ -20,26 +19,32 @@ import { MessageListVisibilityContext } from "./message-list-visibility";
 import { useConversationView } from "@mailflare/plugin-sdk/host/components/messages/use-conversation-view";
 import { useReadingLayout } from "@mailflare/plugin-sdk/host/components/messages/use-two-column-reading";
 import type { MessageListStateControl, MessageSplitLayoutProps, SelectedMessage } from "@mailflare/plugin-sdk/host/components/messages/types";
+import type { MessageListFilter } from "@mailflare/plugin-sdk/host/hooks/types";
+import { useListFilter, withListFilter } from "./use-list-filter";
+import clsx from "clsx";
 
 /** Below this width there is no room for both columns. */
 const TWO_COLUMN_MIN_WIDTH = 700;
-const READER_MIN_WIDTH = 400;
+/** Reader width incl. the 8 px gap that stays free in the columns layout. */
+const READER_MIN_WIDTH = 380;
 /** The same limits for the list above the reader. */
 const SPLIT_MIN_HEIGHT = 480;
 const LIST_MIN_HEIGHT = 160;
 const READER_MIN_HEIGHT = 240;
+const DEFAULT_LIST_WIDTH = 384;
 
 export function MessageSplitLayout({
 	config,
 }: MessageSplitLayoutProps) {
 	const pathname = usePathname();
 	const { query } = useMailSearch();
+	const { filter } = useListFilter();
 	const { selectedMailbox } = useSelectedMailbox();
 	const [conversationView] = useConversationView();
 	const [selectedMessages, setSelectedMessages] = useState<SelectedMessage[]>([]);
 	const [offset, setOffset] = useState(0);
 	const [unreadOnly, setUnreadOnly] = useState(false);
-	const [listWidth, setListWidth] = useState(360);
+	const [listWidth, setListWidth] = useState(DEFAULT_LIST_WIDTH);
 	const [containerWidth, setContainerWidth] = useState(0);
 	const [readingLayout] = useReadingLayout();
 	const [listHeight, setListHeight] = useState(320);
@@ -76,10 +81,8 @@ export function MessageSplitLayout({
 	// resets the shared list here instead of from the page that happens to be
 	// mounted. Comparing keys keeps the initial mount from wiping a selection
 	// that the split view is about to show.
-	const viewKey = [query, selectedMailbox?.id ?? "", config.folder, config.folderId ?? "", grouped, unreadOnly].join("\u0000");
+	const viewKey = [query, selectedMailbox?.id ?? "", config.folder, config.folderId ?? "", grouped, filter].join("\u0000");
 	const previousViewKey = useRef(viewKey);
-	const folderKey = `${config.folder}\u0000${config.folderId ?? ""}`;
-	const previousFolderKey = useRef(folderKey);
 	const showBulkBar = selectedMessages.length > 0 && split;
 
 	useEffect(() => {
@@ -89,21 +92,23 @@ export function MessageSplitLayout({
 		setSelectedMessages([]);
 	}, [viewKey]);
 
-	useEffect(() => {
-		if (previousFolderKey.current === folderKey) return;
-		previousFolderKey.current = folderKey;
-		setUnreadOnly(false);
-	}, [folderKey]);
-
 	useLayoutEffect(() => {
 		// eslint-disable-next-line react-hooks/set-state-in-effect -- localStorage is client-only; restoring it in a lazy initialiser would mismatch the server-rendered markup.
-		setListWidth(readInitialColumnWidth("message-list", 360, 250, 1200));
+		setListWidth(readInitialColumnWidth("message-list", DEFAULT_LIST_WIDTH, 250, 1200));
 		setListHeight(readInitialColumnWidth("message-list-height", 320, LIST_MIN_HEIGHT, 1200));
+	}, []);
+
+	// The header search sits exactly over the list column; the split view owns its resizable width.
+	useLayoutEffect(() => {
+		document.documentElement.style.setProperty("--mail-list-width", `${renderedListWidth}px`);
+	}, [renderedListWidth]);
+	useEffect(() => () => {
+		document.documentElement.style.removeProperty("--mail-list-width");
 	}, []);
 
 	useEffect(() => {
 		if (!userId) return;
-		const savedWidth = readColumnWidth(userId, "message-list", readInitialColumnWidth("message-list", 360, 250, 1200), 250, 1200);
+		const savedWidth = readColumnWidth(userId, "message-list", readInitialColumnWidth("message-list", DEFAULT_LIST_WIDTH, 250, 1200), 250, 1200);
 		// eslint-disable-next-line react-hooks/set-state-in-effect -- the per-user width lives in localStorage and is only known once the user id resolves.
 		setListWidth(savedWidth);
 		saveColumnWidth(userId, "message-list", savedWidth);
@@ -133,17 +138,23 @@ export function MessageSplitLayout({
 	// message never unmounts it. That keeps its state (and its paint) intact when
 	// an action sends the reader back to the folder.
 	const listHidden = hasSelectedMessage && !split;
+	// A single-column layout (phones, narrow tablets and the narrow fallback) shows the open mail on its own screen.
+	const fullScreenReader = listHidden && (narrowViewport || readingLayout !== "rows");
 
 	return (
 		<MessageListStateContext.Provider value={listState}>
 		<ReaderHeaderEndContext.Provider value={(twoColumns || (!split && !narrowViewport && hasSelectedMessage)) ? <ReadingLayoutMenu /> : null}>
-			<div ref={containerRef} className={`h-full min-h-0 overflow-hidden ${split ? "grid" : ""}`} style={twoColumns ? { gridTemplateColumns: `${renderedListWidth}px minmax(0,1fr)` } : stacked ? { gridTemplateRows: `${renderedListHeight}px minmax(0,1fr)` } : undefined}>
+			<div
+				ref={containerRef}
+				className={clsx("h-full min-h-0 min-w-0 overflow-hidden", split && "grid gap-2")}
+				style={twoColumns ? { gridTemplateColumns: `${renderedListWidth}px minmax(0,1fr)` } : stacked ? { gridTemplateRows: `${renderedListHeight}px minmax(0,1fr)` } : undefined}
+			>
 				<div
-					className={`relative h-full min-h-0 min-w-0 overflow-hidden bg-white ${listHidden ? "hidden" : twoColumns ? "border-r border-neutral-200" : stacked ? "border-b border-neutral-200" : ""}`}
+					className={clsx("relative h-full min-h-0 min-w-0 overflow-hidden", listHidden && "hidden")}
 					aria-hidden={listHidden || undefined}
 					inert={listHidden || undefined}
 				>
-					<div className="h-full overflow-hidden">
+					<div className="flex h-full min-h-0 flex-col overflow-hidden bg-surface shadow-none md:rounded-panel md:shadow-panel">
 						<MessageFolderPage
 							config={config}
 							compact={split}
@@ -177,17 +188,11 @@ export function MessageSplitLayout({
 					)}
 				</div>
 				{(selectedMessageId || split) && (
-					<MessageListVisibilityContext.Provider value={{ visible: split, singleColumn: !split, backHref: config.hrefPrefix, backLabel: config.titleKey ? t(config.titleKey) : config.title }}>
-						<MessageDetailNavigationProvider config={config} currentMessageId={selectedMessageId}>
-							{/* Where the reader's text starts: under the avatar beside the list, past it when alone on a wide screen. */}
-							<section className={`min-h-0 min-w-0 overflow-hidden bg-white flex flex-col h-full [--reader-indent:30px] ${split ? "" : "md:[--reader-indent:68px] md:[--reader-name-indent:68px]"}`}>
-								{showBulkBar && (
-									<BulkMessageActionBar
-										folder={config.folderId ? undefined : config.folder}
-										selectedMessages={selectedMessages}
-										onClearSelection={() => setSelectedMessages([])}
-									/>
-								)}
+							<MessageListVisibilityContext.Provider value={{ visible: split, singleColumn: !split, backHref: withListFilter(config.hrefPrefix, filter), backLabel: config.titleKey ? t(config.titleKey) : config.title }}>
+								<MessageDetailNavigationProvider config={config} currentMessageId={selectedMessageId}>
+									<section className={fullScreenReader
+										? "fixed inset-0 z-[80] flex h-dvh w-full min-w-0 flex-col overflow-hidden bg-surface shadow-none"
+										: "flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-surface shadow-none md:rounded-panel md:shadow-panel"}>
 								{/* Drawn from the URL instead of the route's page, so a click never waits for the server. */}
 								{showBulkBar ? (
 									<div className="flex min-h-0 flex-1 items-center justify-center px-6">

@@ -224,7 +224,7 @@ function button(container, label) {
 	return match;
 }
 
-test("the compact rail shows the same buttons as the expanded rail, centred on the last text line", async (t) => {
+test("the compact rail shows the same buttons as the expanded rail, overlaid on the row's top line", async (t) => {
 	const actions = [];
 	const { container, rerender, cleanup } = await renderActions({
 		message: message({ hasUnsubscribe: true }),
@@ -234,12 +234,11 @@ test("the compact rail shows the same buttons as the expanded rail, centred on t
 	});
 	t.after(cleanup);
 
-	const rail = container.querySelector("div.absolute");
-	assert.ok(rail, "the action rail is absolute inside the row");
+	const rail = container.querySelector("div.h-5");
+	assert.ok(rail, "the action rail sits inline on the row's top line");
 	assert.match(rail.className, /(^|\s)bg-\(--row-bg\)(\s|$)/, "the rail takes the surface of its row");
-	assert.match(rail.className, /(^|\s)bottom-1\.5(\s|$)/, "the rail sits on the last text line instead of spanning the row");
-	assert.match(rail.className, /(^|\s)h-8(\s|$)/, "the rail is one button high");
-	assert.doesNotMatch(rail.className, /(^|\s)inset-y-0(\s|$)/, "the rail has no full-height dead click area");
+	assert.match(rail.className, /(^|\s)h-5(\s|$)/, "the rail is one 20 px line high and never cuts the subject line");
+	assert.doesNotMatch(rail.className, /(^|\s)absolute(\s|$)/, "the rail is not an absolute overlay");
 	assert.equal(container.querySelector('[aria-label="actions.unsubscribe"]')?.dataset.iconOnly, "true", "the unsubscribe action is icon-sized in the compact rail");
 
 	assert.ok(button(container, "common.archive"), "archive is a direct action");
@@ -259,7 +258,7 @@ test("the compact rail shows the same buttons as the expanded rail, centred on t
 		compact: true,
 		active: false,
 	});
-	assert.match(container.querySelector("div.absolute").className, /(^|\s)bg-\(--row-bg\)(\s|$)/);
+	assert.match(container.querySelector("div.h-5").className, /(^|\s)bg-\(--row-bg\)(\s|$)/);
 	assert.ok(button(container, "common.markUnread"), "the read button follows the current read state");
 });
 
@@ -702,8 +701,8 @@ test("the compact list exposes actions only beside an open desktop reader", asyn
 	assert.equal(activeActions.dataset.compact, "true");
 	assert.ok(rowActions(open.container, "m2"), "every eligible row can be acted on from the list");
 	assert.match(
-		rowActions(open.container, "m2").parentElement.className,
-		/focus-within:\[--row-bg:var\(--color-neutral-50\)\]/,
+		rowActions(open.container, "m2").closest(".group").className,
+		/focus-within:\[--row-bg:var\(--color-canvas-hover\)\]/,
 		"keyboard focus uses the same row surface as the rail",
 	);
 

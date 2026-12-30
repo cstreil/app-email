@@ -120,10 +120,10 @@ function MessageListRowActionsComponent({ message, folder = "inbox", folderId, o
 
 	return (
 		<>
-			{/* The split-view row shows the same buttons as the full-width row, centred on its last text line (the preview: 20px line, 12px row padding). */}
+			{/* Overlay on the row's own surface: one line high in the split list, inside the content cell in the list-only layout. */}
 			<div className={compact
-				? "pointer-events-none absolute bottom-1.5 right-2 z-10 flex h-8 items-center gap-1 bg-(--row-bg) pl-2 opacity-0 transition-opacity before:absolute before:inset-y-0 before:right-full before:w-8 before:bg-linear-to-r before:from-transparent before:to-(--row-bg) group-hover:opacity-100 group-hover:[&>*]:pointer-events-auto group-focus-within:opacity-100 group-focus-within:[&>*]:pointer-events-auto"
-				: "pointer-events-none absolute inset-y-0 right-6 z-10 flex items-center gap-1 bg-canvas-hover pl-3 opacity-0 transition-opacity before:pointer-events-none before:absolute before:inset-y-0 before:right-full before:w-16 before:bg-linear-to-r before:from-transparent before:to-canvas-hover group-hover:opacity-100 group-hover:[&>*]:pointer-events-auto group-focus-within:opacity-100 group-focus-within:[&>*]:pointer-events-auto"}
+				? "pointer-events-none flex h-5 items-center justify-end gap-0 bg-(--row-bg) opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 [&_svg]:h-3.5 [&_svg]:w-3.5"
+				: "pointer-events-none absolute end-0 top-1/2 z-20 flex h-7 -translate-y-1/2 items-center justify-end gap-0 bg-(--row-bg) opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"}
 			>
 				{message.hasUnsubscribe && (
 					<MessageUnsubscribeButton key={message.id} messageId={message.id} variant="row" iconOnly={compact} />
@@ -131,53 +131,54 @@ function MessageListRowActionsComponent({ message, folder = "inbox", folderId, o
 				<Tooltip label={primaryAction.label}>
 					<Button
 						type="button"
-						variant="round"
-						size="round"
+						variant="ghost"
+						size="icon"
 						disabled={primaryAction.disabled}
 						onClick={primaryAction.onClick}
 						aria-label={primaryAction.label}
+						className={compact ? "size-5 shrink-0 rounded-[5px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg" : "size-7 shrink-0 rounded-[7px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg"}
 					>
 						{primaryAction.icon}
 					</Button>
 				</Tooltip>
 				{canArchive && (
 					<Tooltip label={t("common.archive")}>
-						<Button type="button" variant="round" size="round" onClick={() => void onAction("archive")} aria-label={t("common.archive")}>
+						<Button type="button" variant="ghost" size="icon" className={compact ? "size-5 shrink-0 rounded-[5px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg" : "size-7 shrink-0 rounded-[7px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg"} onClick={() => void onAction("archive")} aria-label={t("common.archive")}>
 							<Archive className="h-4 w-4" />
 						</Button>
 					</Tooltip>
 				)}
 				{canTrash && (
 					<Tooltip label={t("common.trash")}>
-						<Button type="button" variant="round" size="round" onClick={() => void onAction("trash")} aria-label={t("common.trash")}>
+						<Button type="button" variant="ghost" size="icon" className={compact ? "size-5 shrink-0 rounded-[5px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg" : "size-7 shrink-0 rounded-[7px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg"} onClick={() => void onAction("trash")} aria-label={t("common.trash")}>
 							<Trash2 className="h-4 w-4" />
 						</Button>
 					</Tooltip>
 				)}
 				{canDeleteForever && (
 					<Tooltip label={t("common.deleteForever")}>
-						<Button type="button" variant="round" size="round" className="text-red-600 hover:text-red-700" onClick={() => void handleDeleteForever()} aria-label={t("common.deleteForever")}>
+						<Button type="button" variant="ghost" size="icon" className={compact ? "size-5 shrink-0 rounded-[5px] p-0 text-danger hover:bg-surface-muted" : "size-7 shrink-0 rounded-[7px] p-0 text-danger hover:bg-surface-muted"} onClick={() => void handleDeleteForever()} aria-label={t("common.deleteForever")}>
 							<Trash2 className="h-4 w-4" />
 						</Button>
 					</Tooltip>
 				)}
 				{canMarkRead && (
 					<Tooltip label={readAction === "read" ? t("common.markRead") : t("common.markUnread")}>
-						<Button type="button" variant="round" size="round" onClick={() => void onAction(readAction)} aria-label={readAction === "read" ? t("common.markRead") : t("common.markUnread")}>
+						<Button type="button" variant="ghost" size="icon" className={compact ? "size-5 shrink-0 rounded-[5px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg" : "size-7 shrink-0 rounded-[7px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg"} onClick={() => void onAction(readAction)} aria-label={readAction === "read" ? t("common.markRead") : t("common.markUnread")}>
 							{readAction === "read" ? <MailOpen className="h-4 w-4" /> : <Mail className="h-4 w-4" />}
 						</Button>
 					</Tooltip>
 				)}
 				{canMoveCategory && (
 					<Tooltip label={moveCategoryLabel}>
-						<Button type="button" variant="round" size="round" onClick={onPromotionMove} aria-label={moveCategoryLabel}>
+						<Button type="button" variant="ghost" size="icon" className={compact ? "size-5 shrink-0 rounded-[5px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg" : "size-7 shrink-0 rounded-[7px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg"} onClick={onPromotionMove} aria-label={moveCategoryLabel}>
 							<MoveCategoryIcon className="h-4 w-4" />
 						</Button>
 					</Tooltip>
 				)}
 				{canSnooze && (
 					<Tooltip label={snoozed ? t("common.unsnooze") : t("common.snooze")}>
-						<Button type="button" variant="round" size="round" disabled={snoozing} onClick={() => {
+						<Button type="button" variant="ghost" size="icon" className={compact ? "size-5 shrink-0 rounded-[5px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg" : "size-7 shrink-0 rounded-[7px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg"} disabled={snoozing} onClick={() => {
 							if (snoozed) {
 								void handleUnsnooze();
 								return;

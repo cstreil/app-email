@@ -54,7 +54,7 @@ export function MessageUnsubscribeButton({ messageId, variant = "header", iconOn
 					<span
 						role="status"
 						aria-label={t("actions.unsubscribed")}
-						className="flex h-8 w-8 items-center justify-center text-green-700"
+						className="flex h-8 w-8 items-center justify-center text-success"
 					>
 						<MailCheck className="h-4 w-4" aria-hidden="true" />
 					</span>
@@ -62,7 +62,7 @@ export function MessageUnsubscribeButton({ messageId, variant = "header", iconOn
 			);
 		}
 		return (
-			<span role="status" className="flex items-center gap-1 px-1 text-xs font-medium text-green-700">
+			<span role="status" className="flex items-center gap-1 px-1 text-xs font-medium text-success">
 				<MailCheck className="h-3.5 w-3.5" aria-hidden="true" />
 				{t("actions.unsubscribed")}
 			</span>
@@ -73,7 +73,7 @@ export function MessageUnsubscribeButton({ messageId, variant = "header", iconOn
 			type="button"
 			variant={iconOnly ? "round" : "ghost"}
 			size={iconOnly ? "round" : "sm"}
-			className={iconOnly ? undefined : row ? "h-5 border border-neutral-300 px-2 text-xs" : "h-5 px-2 text-xs text-[var(--primary)] hover:text-[var(--primary)]"}
+			className={iconOnly ? undefined : row ? "h-7 rounded-lg px-2 text-xs font-medium text-accent hover:bg-accent-selected" : "h-6 rounded-lg px-1.5 text-xs font-medium text-accent hover:bg-accent-selected"}
 			disabled={pending}
 			aria-label={iconOnly ? t("actions.unsubscribe") : undefined}
 			onClick={(event) => {

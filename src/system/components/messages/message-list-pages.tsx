@@ -26,17 +26,17 @@ function MeasuredPage({ index, onHeight, children }: { index: number; onHeight: 
 		observer.observe(element);
 		return () => observer.disconnect();
 	}, [index, onHeight]);
-	return <div ref={ref} role="presentation" className="divide-y divide-neutral-200">{children}</div>;
+	return <div ref={ref} role="presentation">{children}</div>;
 }
 
 /** A later page: it owns its messages, so unmounting it unloads them. */
-function LoadedPage({ index, height, query, pageSize, onPageData, onHeight, renderRow }: MessageListPageProps) {
+function LoadedPage({ index, height, query, pageSize, onPageData, onHeight, keepRef, renderRow }: MessageListPageProps) {
 	const { t } = useLanguage();
 	const { messages, isLoading, updateMessages } = useMessages(query.folder, query.mailboxId, {
 		...query.filters,
 		limit: pageSize,
 		offset: index * pageSize,
-	}, query.enabled, query.folderId);
+	}, query.enabled, query.folderId, keepRef);
 
 	useEffect(() => {
 		onPageData(index, { messages, updateMessages });
@@ -51,10 +51,14 @@ function LoadedPage({ index, height, query, pageSize, onPageData, onHeight, rend
 			{isLoading ? (
 				<div aria-busy="true" aria-label={t("common.loading")}>
 					{Array.from({ length: Math.ceil(height / ESTIMATED_ROW_HEIGHT) }, (_, row) => (
-						<div key={row} className="space-y-2 px-4 py-3" style={{ height: ESTIMATED_ROW_HEIGHT }}>
-							<Skeleton className="h-4 w-1/3" />
-							<Skeleton className="h-4 w-4/5" />
-							<Skeleton className="h-3 w-2/3" />
+						<div key={row} className="grid min-h-20 grid-cols-[8px_36px_minmax(0,1fr)] items-start gap-x-2 px-2 py-2.5" style={{ height: ESTIMATED_ROW_HEIGHT }}>
+							<span />
+							<Skeleton className="col-start-2 size-9 rounded-full" />
+							<div className="col-start-3 min-w-0 space-y-2 pt-0.5">
+								<Skeleton className="h-4 w-1/3" />
+								<Skeleton className="h-4 w-4/5" />
+								<Skeleton className="h-3.5 w-2/3" />
+							</div>
 						</div>
 					))}
 				</div>
@@ -73,7 +77,7 @@ function LoadedPage({ index, height, query, pageSize, onPageData, onHeight, rend
  * The split-view list as one continuous scroll: pages load as they come near the
  * viewport and unload again once they are a few pages away.
  */
-export function MessageListPages({ query, pageSize, total, firstPage, pages, onPageData, selectedIds, scrollElement, renderRow }: MessageListPagesProps) {
+export function MessageListPages({ query, pageSize, total, firstPage, pages, onPageData, selectedIds, scrollElement, keepRef, renderRow }: MessageListPagesProps) {
 	const listRef = useRef<HTMLDivElement>(null);
 	const [viewport, setViewport] = useState({ top: 0, height: 1000 });
 	const [heights, setHeights] = useState<Record<number, number>>({});
@@ -113,7 +117,7 @@ export function MessageListPages({ query, pageSize, total, firstPage, pages, onP
 	const sumHeights = (from: number, to: number) => pageHeights.slice(from, to).reduce((sum, height) => sum + height, 0);
 
 	return (
-		<div ref={listRef} role="presentation" className="divide-y divide-neutral-200">
+		<div ref={listRef} role="presentation">
 			{active.map((index, position) => {
 				const gap = sumHeights(position === 0 ? 0 : active[position - 1] + 1, index);
 				return (
@@ -122,7 +126,7 @@ export function MessageListPages({ query, pageSize, total, firstPage, pages, onP
 						{index === 0 ? (
 							<MeasuredPage index={0} onHeight={onHeight}>{firstPage.map(renderRow)}</MeasuredPage>
 						) : (
-							<LoadedPage index={index} height={pageHeights[index]} query={query} pageSize={pageSize} onPageData={onPageData} onHeight={onHeight} renderRow={renderRow} />
+							<LoadedPage index={index} height={pageHeights[index]} query={query} pageSize={pageSize} onPageData={onPageData} onHeight={onHeight} keepRef={keepRef} renderRow={renderRow} />
 						)}
 					</Fragment>
 				);

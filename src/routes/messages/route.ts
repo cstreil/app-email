@@ -45,6 +45,7 @@ async function getHandler(request: Request) {
 	const title = url.searchParams.get("title")?.trim();
 	const read = url.searchParams.get("read");
 	const starred = url.searchParams.get("starred");
+	const listFilter = url.searchParams.get("filter");
 	const category = url.searchParams.get("category");
 	const snoozed = url.searchParams.get("snoozed");
 	const scheduled = url.searchParams.get("scheduled");
@@ -110,6 +111,15 @@ async function getHandler(request: Request) {
 		// Starred spans folders, but not what was thrown out.
 		conditions.push(notInArray(messages.status, ["trash", "spam"]));
 	}
+	// The row's conversation covers every member in this folder, even ones the list filter hides.
+	const memberConditions = [...conditions];
+	// The Alle / Ungelesen / Markiert filter combines with the folder, label and search scope.
+	if (listFilter === "unread") {
+		conditions.push(eq(messages.read, false));
+	}
+	if (listFilter === "starred") {
+		conditions.push(eq(messages.starred, true));
+	}
 	if (snoozed === "true") {
 		conditions.push(eq(messages.status, "received"));
 		conditions.push(isNull(messages.folderId));
@@ -142,6 +152,7 @@ async function getHandler(request: Request) {
 		conditions.push(...buildSearchConditions(title ? `${query ?? ""} subject:"${title}"` : query ?? "", getRequestTimeZone(request, user.timeZone)));
 	}
 	const where = and(...conditions);
+	const memberWhere = and(...memberConditions);
 	// Messages that were never threaded (older rows, drafts) stand alone.
 	const threadKey = sql<string>`coalesce(${messages.threadId}, ${messages.id})`;
 
@@ -175,7 +186,7 @@ async function getHandler(request: Request) {
 			selectInBatches(page.ids, (batch) => db
 				.select({ id: messages.id, key: threadKey, read: messages.read, direction: messages.direction, status: messages.status })
 				.from(messages)
-				.where(and(where, inArray(threadKey, db.select({ key: threadKey }).from(messages).where(inArray(messages.id, batch)))))),
+				.where(and(memberWhere, inArray(threadKey, db.select({ key: threadKey }).from(messages).where(and(where, inArray(messages.id, batch))))))),
 		]);
 		const rowById = new Map(pageRows.map((row) => [row.id, row]));
 		rows = page.ids.map((id) => rowById.get(id)).filter((row): row is ListMessage => !!row);
@@ -259,13 +270,14 @@ async function getHandler(request: Request) {
 				),
 			] as const),
 		),
-		// A conversation row shows the invitation of any message it stands for.
+		// A conversation row shows the invitation and attachment mark of any message it stands for.
 		selectInBatches(rows.flatMap((row) => threadMessageIds.get(row.threadId ?? row.id) ?? [row.id]), (batch) => db
-			.select({ messageId: messageAttachments.messageId, type: messageAttachments.contentType, filename: messageAttachments.filename })
+			.select({ messageId: messageAttachments.messageId, type: messageAttachments.contentType, filename: messageAttachments.filename, disposition: messageAttachments.disposition })
 			.from(messageAttachments)
 			.where(inArray(messageAttachments.messageId, batch))),
 	]);
 	const inviteMessageIds = new Set(attachmentRows.filter(isInviteAttachment).map((row) => row.messageId));
+	const attachmentMessageIds = new Set(attachmentRows.filter((row) => row.disposition === "attachment").map((row) => row.messageId));
 	const threadCounts = new Map<string, { total: number; unread: number }>();
 	for (const row of countRows) {
 		if (row.threadId) threadCounts.set(row.threadId, { total: row.total, unread: Number(row.unread ?? 0) });
@@ -293,11 +305,13 @@ async function getHandler(request: Request) {
 		const contactMap = contactMapsByUserId.get(message.userId);
 		const accountName = message.mailboxId ? mailboxNameMap.get(message.mailboxId) : null;
 		const firstTo = getFirstEmailAddressEntry(message.toAddr);
+		const rowMemberIds = threadMessageIds.get(message.threadId ?? message.id) ?? [message.id];
 		return {
 			...message,
 			snippet: message.snippet,
+			hasAttachment: rowMemberIds.some((id) => attachmentMessageIds.has(id)),
 			...(scheduledAtByMessageId.has(message.id) ? { scheduledAt: scheduledAtByMessageId.get(message.id) } : {}),
-			...((threadMessageIds.get(message.threadId ?? message.id) ?? [message.id]).some((id) => inviteMessageIds.has(id)) ? { hasInvite: true } : {}),
+			...(rowMemberIds.some((id) => inviteMessageIds.has(id)) ? { hasInvite: true } : {}),
 			...(decorations.has(message.id) ? { plugins: decorations.get(message.id) } : {}),
 			...(noteSummaries.has(message.id) ? { noteCount: noteSummaries.get(message.id)!.count, notePreview: noteSummaries.get(message.id)!.preview } : {}),
 			...(rowLabels.has(message.id) ? { labels: rowLabels.get(message.id) } : {}),

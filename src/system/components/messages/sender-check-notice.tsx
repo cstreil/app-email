@@ -24,7 +24,7 @@ export function SenderCheckBadge({ message, className }: SenderCheckBadgeProps) 
 	return (
 		<span
 			title={warning.reasons.map((reason) => t(reasonKeys[reason])).join(" ")}
-			className={cn("mt-1 inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800", className)}
+			className={cn("inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800", className)}
 		>
 			<ShieldAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
 			{t("message.senderCheckShort")}
@@ -53,7 +53,7 @@ export function SenderCheckNotice({
 					aria-expanded={detailsOpen}
 					aria-label={t("message.senderCheckTitle")}
 					className={cn(
-						"flex w-full items-center gap-2 rounded-xl border px-3 py-2 text-left text-[13px] font-medium transition-colors",
+						"flex w-full items-center gap-2 rounded-[10px] border px-3.5 py-2.5 text-left text-[13px] font-medium transition-colors",
 						"focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-600",
 						detailsOpen
 							? "border-amber-300 bg-amber-100 text-amber-950 hover:bg-amber-200/40"
