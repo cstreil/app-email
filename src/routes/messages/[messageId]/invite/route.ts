@@ -11,6 +11,8 @@ import { answerICloudInvitation, dmarcDomainFromDetail, extractICloudInvitationL
 import { findInviteAttachment, MAX_INVITE_BYTES } from "@mailflare/plugin-sdk/host/lib/calendar/invite-attachment";
 import { addExcludedOccurrence, normalizeInviteSender, planInviteAnswer, senderMayChangeInviteEvent, singleCalendarAddress } from "@mailflare/plugin-sdk/host/lib/calendar/invite-rules";
 import { findEventByUid, inviteEventId, inviteEventValues, listOwnAddresses, recipientInviteTimeZone, storedOrganizer, upsertEventOverride } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
+import { buildParticipantsJson, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { insertCalendarEvent, updateCalendarEvent } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { hasValidSessionMutationOrigin } from "@mailflare/plugin-sdk/host/lib/auth/origin";
 import { getEmailAddress, splitEmailAddressList } from "@mailflare/plugin-sdk/host/lib/email/address";
 import { getAttachmentForUser, listMessageAttachments } from "@mailflare/plugin-sdk/host/lib/email/attachments";
@@ -28,7 +30,7 @@ import { appGate } from "@mailflare/plugin-sdk/host/lib/apps/gate";
 type CurrentUser = NonNullable<Awaited<ReturnType<typeof getCurrentUser>>>;
 
 /** `unreadable` means a calendar file exists but could not be read; the routes answer that with a 422, never a 500. */
-async function loadInvite(env: CloudflareEnv, user: CurrentUser, messageId: string, timeZone: string | (() => Promise<string>)): Promise<{ invite: ParsedInvite | null; unreadable: boolean }> {
+async function loadInvite(env: CloudflareEnv, user: CurrentUser, messageId: string, timeZone: string | (() => Promise<string>)): Promise<{ invite: ParsedInvite | null; unreadable: boolean; rawText?: string | null }> {
 	const attachments = await listMessageAttachments(env, messageId);
 	const candidate = findInviteAttachment(attachments);
 	if (!candidate || candidate.size > MAX_INVITE_BYTES) return { invite: null, unreadable: false };
@@ -39,8 +41,9 @@ async function loadInvite(env: CloudflareEnv, user: CurrentUser, messageId: stri
 	]);
 	if (!result) return { invite: null, unreadable: false };
 	try {
-		const invite = parseInvite(await result.object.text(), { timeZone: zone });
-		return { invite, unreadable: !invite };
+		const rawText = await result.object.text();
+		const invite = parseInvite(rawText, { timeZone: zone });
+		return { invite, unreadable: !invite, rawText };
 	} catch (error) {
 		console.error(`Invitation in ${messageId} could not be read`, maskICloudSecret(error instanceof Error ? error.message : String(error)));
 		return { invite: null, unreadable: true };
@@ -199,7 +202,7 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 	const db = getDb(env);
 	// Stored on the event below, so the next inbound update of an all-day or floating invitation finds the same zone.
 	const userZone = await inviteZone(db, request, user);
-	const { invite, unreadable } = await loadInvite(env, user, messageId, userZone);
+	const { invite, unreadable, rawText } = await loadInvite(env, user, messageId, userZone);
 	if (unreadable) return NextResponse.json(UNREADABLE, { status: 422 });
 	if (!invite) return NextResponse.json({ error: "This message has no readable invitation" }, { status: 404 });
 	if (isCounter && invite.method !== "REQUEST") return NextResponse.json({ error: "A new time can only be proposed for an invitation request" }, { status: 400 });
@@ -230,39 +233,61 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 		})) return NextResponse.json({ error: "This invitation does not come from the sender of the existing event" }, { status: 409 });
 	}
 	const plan = planInviteAnswer(invite, response, existing);
+	const schemaReady = await calendarSchemaReady(env);
+	const isDavResource = !!found && (found.body !== null || found.event.davObjectId === found.event.id);
+	const organizer = invite.organizer ?? existing?.organizer ?? null;
+	const participantsFor = (row: typeof existing) => buildParticipantsJson({
+		organizer, organizerName: invite.organizerName, attendees: invite.attendees.map((attendee) => attendee.email),
+		attendeeResponses: row?.attendeeResponses ?? null, existing: row?.participants ?? null,
+	});
+	const rawBody = (eventId: string) => !isDavResource && rawText ? { body: rawText, uid: invite.uid, name: `${eventId}.ics` } : null;
 	let eventId: string | null = null;
 	if (plan.action === "delete") {
 		// A CalDAV master's override rows hang off dav_object_id, not a foreign key, so remove them with it.
-		if (found && (found.body !== null || found.event.davObjectId === found.event.id)) {
+		if (isDavResource) {
 			await db.delete(calendarEvents).where(and(eq(calendarEvents.userId, user.id), or(eq(calendarEvents.id, id), eq(calendarEvents.davObjectId, id))));
 		} else {
 			await db.delete(calendarEvents).where(where);
 		}
 	} else if (plan.action === "exclude" && existing) {
-		await db.update(calendarEvents).set({ excludedOccurrences: addExcludedOccurrence(existing.excludedOccurrences, plan.occurrence), inviteSender: existing.inviteSender || sender, updatedAt: new Date() }).where(where);
+		await updateCalendarEvent(db, { id: existing.id, userId: user.id }, {
+			excludedOccurrences: addExcludedOccurrence(existing.excludedOccurrences, plan.occurrence), inviteSender: existing.inviteSender || sender,
+			uid: existing.uid ?? invite.uid, organizer, participants: participantsFor(existing), inviteDtstamp: existing.inviteDtstamp ?? invite.dtstamp ?? null,
+		}, { schemaReady, existing, rawBody: rawBody(existing.id), syncLegacy: false });
 		eventId = existing.id;
 	} else if (plan.action === "none") {
 		eventId = existing?.id ?? null;
 	} else if (plan.action === "status" && existing) {
 		// The calendar already holds a newer revision of this invitation; record the answer without reverting it.
-		await db.update(calendarEvents).set({ responseStatus: response, inviteSender: existing.inviteSender || sender, timeZone: existing.timeZone ?? userZone, updatedAt: new Date() }).where(where);
+		await updateCalendarEvent(db, { id: existing.id, userId: user.id }, {
+			responseStatus: response, inviteSender: existing.inviteSender || sender, timeZone: existing.timeZone ?? userZone,
+			uid: existing.uid ?? invite.uid, organizer, participants: participantsFor(existing), inviteDtstamp: existing.inviteDtstamp ?? invite.dtstamp ?? null,
+		}, { schemaReady, existing, rawBody: rawBody(existing.id), syncLegacy: false });
 		eventId = existing.id;
 	} else if (plan.action === "upsert-override" && existing) {
 		// Answering one occurrence of a series edits only that occurrence; the series row keeps its times and
 		// revision. Never touches tombstones: those live only in the automatic inbound path.
 		await upsertEventOverride(db, existing.id, { occurrenceMs: plan.occurrence.getTime(), startsAt: invite.startsAt, endsAt: invite.endsAt });
-		await db.update(calendarEvents).set({ inviteSender: existing.inviteSender || sender, timeZone: existing.timeZone ?? userZone, updatedAt: new Date() }).where(where);
+		await updateCalendarEvent(db, { id: existing.id, userId: user.id }, {
+			inviteSender: existing.inviteSender || sender, timeZone: existing.timeZone ?? userZone,
+			uid: existing.uid ?? invite.uid, organizer, participants: participantsFor(existing), inviteDtstamp: existing.inviteDtstamp ?? invite.dtstamp ?? null,
+		}, { schemaReady, existing, syncLegacy: false });
 		eventId = existing.id;
 	} else {
 		const values = {
 			...inviteEventValues(invite, invite.timeZone ?? userZone, existing?.excludedOccurrences),
 			responseStatus: response, inviteMessageId: messageId, inviteSender: existing?.inviteSender || sender,
+			uid: existing?.uid ?? invite.uid, organizer, participants: participantsFor(existing), inviteDtstamp: existing?.inviteDtstamp ?? invite.dtstamp ?? null,
 		};
 		// The colour is chosen only when the row is created, so one the user changed is kept.
 		// The reminder is written once on insert, and on update only when the row has none.
 		const insertValues = invite.alarmMinutes != null ? { ...values, reminderMinutes: invite.alarmMinutes } : values;
 		const updateValues = existing?.reminderMinutes == null ? insertValues : values;
-		await db.insert(calendarEvents).values({ id, userId: user.id, mailboxId: message.mailboxId, color: response === "tentative" ? "#7c3aed" : "#2563eb", ...insertValues }).onConflictDoUpdate({ target: calendarEvents.id, set: updateValues });
+		if (existing) {
+			await updateCalendarEvent(db, { id, userId: user.id }, updateValues, { schemaReady, existing, rawBody: rawBody(id) });
+		} else {
+			await insertCalendarEvent(db, user.id, { id, userId: user.id, mailboxId: message.mailboxId, color: response === "tentative" ? "#7c3aed" : "#2563eb", ...insertValues }, { schemaReady, rawBody: rawBody(id) });
+		}
 		eventId = id;
 	}
 
