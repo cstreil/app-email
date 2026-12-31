@@ -40,7 +40,7 @@ function keywordCount(
 	if (starred) count += 1;
 	if (answered) count += 1;
 	if (forwarded) count += 1;
-	if (row.status === "draft" || row.status === "template" || (row.status === "trash" && row.privateDraft)) count += 1;
+	if (row.status === "draft" || row.status === "template" || row.status === "failed" || (row.status === "trash" && row.privateDraft)) count += 1;
 	if (row.category === "promotions") count += 1;
 	return count;
 }

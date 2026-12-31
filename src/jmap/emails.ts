@@ -2,7 +2,7 @@ import { isArgumentObject, responseMap, validateEmailQueryArguments } from "./re
 import { and, asc, count, countDistinct, desc, eq, inArray, sql } from "drizzle-orm";
 import { emailChangesSince, threadChangesSince } from "./changes";
 import { messages } from "@mailflare/plugin-sdk/host/db/schema";
-import { DRAFT_FILTER_PARAMS, draftsVisibleTo, isOthersDraft } from "@mailflare/plugin-sdk/host/lib/email/draft-access";
+import { DRAFT_FILTER_PARAMS, draftsVisibleTo, isOthersDraft, logMessageHidden } from "@mailflare/plugin-sdk/host/lib/email/draft-access";
 import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { buildSnippet, parseRawMime } from "@mailflare/plugin-sdk/host/lib/email/parse";
 import { getAuthorizedSenderAddress } from "@mailflare/plugin-sdk/host/lib/email/sender";
@@ -193,7 +193,7 @@ export const emailQuery: JmapMethodHandler = async (ctx, args) => {
 	// The answer follows from the stored messages and labels alone, so it is kept for as long as the state stands still
 	// (state-cache.ts). `hasAttachment` reads another table, whose rows arrive after the message's own change.
 	const cacheKey = cacheableQuery(args) ? JSON.stringify([args.filter ?? null, args.sort ?? null, collapse]) : null;
-	const cached = <T>(part: string, load: () => Promise<T>) => (cacheKey ? cachedForState(ctx, `email-query:v4\n${part}\n${cacheKey}`, load) : load());
+	const cached = <T>(part: string, load: () => Promise<T>) => (cacheKey ? cachedForState(ctx, `email-query:v5\n${part}\n${cacheKey}`, load) : load());
 	const countTotal = () =>
 		cached("total", async () => {
 			const [row] = await ctx.db.select({ n: collapse ? countDistinct(threadKey) : count() }).from(messages).where(where);
@@ -553,7 +553,7 @@ export async function updateEmailRow(
 		if (targetRef.kind === "folder" && !(await findFolder(ctx, row.mailboxId, targetRef.folderId))) {
 			return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown folder" } };
 		}
-		const ownDraft = (row.status === "draft" || row.status === "template") && row.userId === ctx.auth.userId;
+		const ownDraft = (row.status === "draft" || row.status === "template" || row.status === "failed") && row.userId === ctx.auth.userId;
 		if (!env.manageable.has(row.mailboxId) && !(env.allowDraftSend && ownDraft)) {
 			return { error: { type: "forbidden", description: "Moving mail needs full access to the mailbox" } };
 		}
@@ -598,6 +598,8 @@ export async function updateEmailRow(
 	if (labelChange?.starred !== undefined) set.starred = labelChange.starred;
 	if (move) Object.assign(set, move.set);
 	if (Object.keys(set).length) await ctx.db.update(messages).set(set).where(eq(messages.id, row.id));
+	// A row that turns private disappears for other shared-mailbox readers; their change feeds need a destroyed entry.
+	if (set.privateDraft === true && row.privateDraft !== true) await logMessageHidden(ctx.db, row);
 	if (labelChange && (labelChange.answered !== undefined || labelChange.forwarded !== undefined)) {
 		await setMessageFlags(ctx.db, row.id, {
 			...(labelChange.answered !== undefined ? { answered: labelChange.answered } : {}),
@@ -681,12 +683,12 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 			continue;
 		}
 		// Delegates may delete their own drafts; anything else needs full_access.
-		const ownDraft = (row.status === "draft" || row.status === "template") && row.userId === ctx.auth.userId;
+		const ownDraft = (row.status === "draft" || row.status === "template" || row.status === "failed") && row.userId === ctx.auth.userId;
 		if (!writable.has(row.mailboxId) || !(manageable.has(row.mailboxId) || ownDraft)) {
 			notDestroyed[id] = { type: "forbidden" };
 			continue;
 		}
-		if (row.status === "trash" || row.status === "draft" || row.status === "template") await deleteMessageWithObjects(ctx.env, ctx.db, row.id, row.rawR2Key);
+		if (row.status === "trash" || row.status === "draft" || row.status === "template" || row.status === "failed") await deleteMessageWithObjects(ctx.env, ctx.db, row.id, row.rawR2Key);
 		else await ctx.db.update(messages).set({ status: "trash", folderId: null }).where(eq(messages.id, id));
 		destroyed.push(id);
 	}

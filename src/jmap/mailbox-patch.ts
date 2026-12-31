@@ -86,7 +86,7 @@ export function planMailboxMove(row: MessageRow, target: MailboxRef, options: { 
 	}
 	const neverSent = row.privateDraft || isDraft || status === "queued" || status === "failed";
 	if (neverSent) {
-		if (target.kind === "role" && target.role === "trash") return { set: { status: "trash", folderId: null } };
+		if (target.kind === "role" && target.role === "trash") return { set: { status: "trash", folderId: null, ...(status === "failed" ? { privateDraft: true } : {}) } };
 		return invalid(status === "queued" || status === "failed" ? "Scheduled mail cannot be moved" : "Drafts can only be moved to Trash");
 	}
 	if (!["received", "sent", "archived", "spam", "trash"].includes(status)) return invalid("This message cannot be moved");

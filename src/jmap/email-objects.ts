@@ -40,7 +40,7 @@ export function keywordsFor(row: MessageRow, modes?: ReadonlyMap<string, Promoti
 	if (row.starred) keywords[KEYWORD_FLAGGED] = true;
 	if (flags?.answered) keywords[KEYWORD_ANSWERED] = true;
 	if (flags?.forwarded) keywords[KEYWORD_FORWARDED] = true;
-	if (row.status === "draft" || row.status === "template" || (row.status === "trash" && row.privateDraft)) keywords[KEYWORD_DRAFT] = true;
+	if (row.status === "draft" || row.status === "template" || row.status === "failed" || (row.status === "trash" && row.privateDraft)) keywords[KEYWORD_DRAFT] = true;
 	if (row.category === "promotions" && row.mailboxId && (modes?.get(row.mailboxId) ?? "off") !== "off") keywords[KEYWORD_PROMOTION] = true;
 	const showsLabels = row.status !== "trash" && row.status !== "spam";
 	if (showsLabels) {

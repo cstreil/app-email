@@ -82,10 +82,10 @@ export function statusToRole(status: string): SystemRole | null {
 			return "inbox";
 		case "sent":
 		case "queued":
-		case "failed":
 			return "sent";
 		case "draft":
 		case "template":
+		case "failed":
 			return "drafts";
 		case "archived":
 			return "archive";

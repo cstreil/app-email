@@ -22,6 +22,9 @@ export function mailboxRefCondition(ref: MailboxRef): SQL {
 	const base = eq(messages.mailboxId, ref.mailboxId);
 	if (ref.kind === "account") return base;
 	if (ref.kind === "folder") return and(base, inFolder(ref.folderId))!;
+	// Failed outbound rows were never sent. JMAP shows them in Drafts with $draft, never in Sent.
+	if (ref.role === "sent") return and(base, isNull(messages.folderId), inArray(messages.status, ["sent", "queued"]))!;
+	if (ref.role === "drafts") return and(base, isNull(messages.folderId), inArray(messages.status, ["draft", "template", "failed"]))!;
 	return and(base, inSystemFolder(placeOfRole(ref.role)))!;
 }
 
@@ -76,7 +79,8 @@ export function keywordCondition(keyword: string, present: boolean, table: Messa
 		}
 		case KEYWORD_DRAFT: {
 			// A draft keeps its $draft keyword while it sits in Trash so it can be restored to Drafts.
-			const isDraft = or(inArray(table.status, ["draft", "template"]), and(eq(table.status, "trash"), eq(table.privateDraft, true)))!;
+			// Failed outbound rows were never sent, so JMAP treats them as drafts too.
+			const isDraft = or(inArray(table.status, ["draft", "template", "failed"]), and(eq(table.status, "trash"), eq(table.privateDraft, true)))!;
 			return present ? isDraft : not(isDraft);
 		}
 		case KEYWORD_PROMOTION:

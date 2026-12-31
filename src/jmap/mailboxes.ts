@@ -34,7 +34,7 @@ const ZERO_COUNTS: Counts = { total: 0, unread: 0, totalThreads: 0, unreadThread
 async function loadCounts(ctx: JmapContext, mailboxIds: string[]): Promise<ReadonlyMap<string, Counts>> {
 	// The grouped scan reads every message of the mailboxes, and clients ask for it on every poll.
 	// Cached as entries: the stored layer keeps JSON.
-	return new Map(await cachedForState(ctx, `mailbox-counts:v3\n${[...mailboxIds].sort().join(",")}`, async () => [...(await scanCounts(ctx, mailboxIds))]));
+	return new Map(await cachedForState(ctx, `mailbox-counts:v4\n${[...mailboxIds].sort().join(",")}`, async () => [...(await scanCounts(ctx, mailboxIds))]));
 }
 
 async function scanCounts(ctx: JmapContext, mailboxIds: string[]): Promise<Map<string, Counts>> {
@@ -42,8 +42,8 @@ async function scanCounts(ctx: JmapContext, mailboxIds: string[]): Promise<Map<s
 	if (mailboxIds.length === 0) return result;
 	const roleKey = sql<string | null>`case
 		when ${messages.folderId} is not null then null
-		when ${messages.status} in ('sent', 'queued', 'failed') then 'sent'
-		when ${messages.status} in ('draft', 'template') then 'drafts'
+		when ${messages.status} in ('sent', 'queued') then 'sent'
+		when ${messages.status} in ('draft', 'template', 'failed') then 'drafts'
 		when ${messages.status} = 'received' then 'inbox'
 		when ${messages.status} = 'archived' then 'archive'
 		when ${messages.status} = 'spam' then 'junk'

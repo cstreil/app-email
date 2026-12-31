@@ -2,11 +2,12 @@ import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import { agentDraftMetadata, messageAttachments, messages, messageTracking, outboundJobs } from "@mailflare/plugin-sdk/host/db/schema";
 import { sendEmail } from "@mailflare/plugin-sdk/host/lib/email/send";
 import { SuppressedRecipientError, suppressedSubmissionError } from "@mailflare/plugin-sdk/host/lib/deliverability/suppression-utils";
-import { readOutboundRecipientRefusal, recipientRefusedSubmissionError } from "@mailflare/plugin-sdk/host/lib/email/outbound-failure";
+import { createOutboundFailure, readOutboundRecipientRefusal, recipientRefusedSubmissionError } from "@mailflare/plugin-sdk/host/lib/email/outbound-failure";
 import { loadMessageAttachmentRefs } from "@mailflare/plugin-sdk/host/lib/email/attachments";
 import { loadDraftOrigin, type MessageOrigin } from "@mailflare/plugin-sdk/host/lib/email/message-flags";
 import { deleteMessageWithObjects } from "@mailflare/plugin-sdk/host/lib/email/message-cleanup";
 import { selectInBatches } from "@mailflare/plugin-sdk/host/lib/db-params";
+import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { deleteUnreferencedObjects } from "@mailflare/plugin-sdk/host/lib/drive/shared-objects";
 import { decodeIdentityId, decodeMailboxRef, identityId } from "./ids";
 import { listJmapMailboxes, listSendableAddresses } from "./access";
@@ -161,6 +162,7 @@ export const emailSubmissionSet: JmapMethodHandler = async (ctx, args) => {
 			notCreated[creationId] = { type: "forbidden", description: "Review and confirm this AI draft in Mailflare before sending" };
 			continue;
 		}
+		const failedJobsBefore = new Set((await ctx.db.select({ id: outboundJobs.id }).from(outboundJobs).where(and(eq(outboundJobs.userId, ctx.auth.userId), eq(outboundJobs.status, "failed")))).map((job) => job.id));
 		try {
 			const attachments = await loadMessageAttachmentRefs(ctx.env, draft.id);
 			const resolvedThreadId = draft.threadId ?? await resolveReplyDraftThread(ctx, identity.mailboxId, draft.inReplyTo, draft.references);
@@ -190,18 +192,31 @@ export const emailSubmissionSet: JmapMethodHandler = async (ctx, args) => {
 				allowedMailboxIds: ctx.auth.mailboxIds ?? undefined,
 				publicOrigin: ctx.origin,
 				jmapSubmission: { emailId: draft.id, identityId: value.identityId, threadId },
+				discardFailedCopy: true,
 			};
 			const result = await sendEmail(ctx.env, sendInput as unknown as Parameters<typeof sendEmail>[1]);
-			// The outbound job is what EmailSubmission/get and /query can answer from.
-			const [job] = await ctx.db
-				.select({ id: outboundJobs.id })
-				.from(outboundJobs)
-				.where(and(eq(outboundJobs.userId, ctx.auth.userId), eq(outboundJobs.messageId, result.messageId)))
-				.orderBy(desc(outboundJobs.createdAt))
-				.limit(1);
+			// From here on the provider has the mail. Bookkeeping failures are logged, never turned into
+			// notCreated, because a client retry would send the message a second time.
+			let job: { id: string } | undefined;
+			try {
+				// The outbound job is what EmailSubmission/get and /query can answer from.
+				const jobs = await ctx.db
+					.select({ id: outboundJobs.id })
+					.from(outboundJobs)
+					.where(and(eq(outboundJobs.userId, ctx.auth.userId), eq(outboundJobs.messageId, result.messageId)))
+					.orderBy(desc(outboundJobs.createdAt))
+					.limit(1);
+				job = jobs[0];
+			} catch (error) {
+				console.error(`Submission job lookup failed after sending ${draft.id}`, error);
+			}
 			const submissionId = job?.id ?? result.messageId;
 			if (resolvedThreadId && !draft.threadId) {
-				await ctx.db.update(messages).set({ threadId: resolvedThreadId }).where(eq(messages.id, draft.id));
+				try {
+					await ctx.db.update(messages).set({ threadId: resolvedThreadId }).where(eq(messages.id, draft.id));
+				} catch (error) {
+					console.error(`Submission thread update failed after sending ${draft.id}`, error);
+				}
 			}
 			ctx.createdIds[creationId] = submissionId;
 			created[creationId] = {
@@ -218,6 +233,31 @@ export const emailSubmissionSet: JmapMethodHandler = async (ctx, args) => {
 			};
 			successful.push({ creationId, submissionId, draftId: draft.id, sentId: result.messageId, threadId, jobExists: !!job });
 		} catch (error) {
+			// A refused submission must stay findable for support even when sendEmail failed before storing a job.
+			try {
+				const failedJobs = await ctx.db.select({ id: outboundJobs.id }).from(outboundJobs).where(and(eq(outboundJobs.userId, ctx.auth.userId), eq(outboundJobs.status, "failed")));
+				if (!failedJobs.some((job) => !failedJobsBefore.has(job.id))) {
+					await ctx.db.insert(outboundJobs).values({
+						id: newId("job"),
+						userId: ctx.auth.userId,
+						messageId: null,
+						status: "failed",
+						payload: JSON.stringify({
+							userId: ctx.auth.userId,
+							mailboxId: identity.mailboxId,
+							from: identity.address,
+							to: draft.toAddr,
+							cc: draft.ccAddr ?? undefined,
+							bcc: draft.bccAddr ?? undefined,
+							subject: draft.subject ?? "(no subject)",
+							jmapSubmission: { emailId: draft.id, identityId: value.identityId, threadId: draft.threadId ?? draft.id },
+						}),
+						error: JSON.stringify(createOutboundFailure(error, false)),
+					});
+				}
+			} catch (jobError) {
+				console.error(`Could not record refused JMAP submission for ${draft.id}`, jobError);
+			}
 			if (error instanceof SuppressedRecipientError) {
 				notCreated[creationId] = suppressedSubmissionError(error, [draft.toAddr, draft.ccAddr, draft.bccAddr]);
 				continue;
@@ -231,7 +271,12 @@ export const emailSubmissionSet: JmapMethodHandler = async (ctx, args) => {
 		}
 	}
 
-	const afterSubmitState = await getEmailState(ctx);
+	let afterSubmitState = oldState;
+	try {
+		afterSubmitState = await getEmailState(ctx);
+	} catch (error) {
+		console.error("Submission state lookup failed after sending", error);
+	}
 	const updated = responseMap<{ mailboxIds: Record<string, boolean> } | null>();
 	const notUpdated = responseMap<unknown>();
 	const destroyed: string[] = [];
@@ -258,15 +303,16 @@ export const emailSubmissionSet: JmapMethodHandler = async (ctx, args) => {
 	if (implicitRequested) {
 		for (const item of successful) {
 			if (destroyTargets.has(item.draftId)) {
-				const [draftRow] = await loadMessages(ctx, [item.draftId]);
-				if (!draftRow) {
-					notDestroyed[item.draftId] = { type: "notFound" };
-					continue;
-				}
 				try {
+					const [draftRow] = await loadMessages(ctx, [item.draftId]);
+					if (!draftRow) {
+						notDestroyed[item.draftId] = { type: "notFound" };
+						continue;
+					}
 					await deleteMessageWithObjects(ctx.env, ctx.db, draftRow.id, draftRow.rawR2Key);
 					destroyed.push(item.draftId);
 				} catch (error) {
+					console.error(`Submission destroy follow-up failed after sending ${item.draftId}`, error);
 					notDestroyed[item.draftId] = { type: "serverFail", description: error instanceof Error ? error.message : "Could not destroy the Email" };
 				}
 				continue;
@@ -278,80 +324,90 @@ export const emailSubmissionSet: JmapMethodHandler = async (ctx, args) => {
 				continue;
 			}
 			const patch = patchValue;
-			const [draftRow] = await loadMessages(ctx, [item.draftId]);
-			if (!draftRow || !draftRow.mailboxId) {
-				notUpdated[item.draftId] = { type: "notFound" };
-				continue;
-			}
-			let adoptSent = false;
-			if (invalidEmailUpdateProperties(patch, item.draftId).length === 0) {
-				const requested = parseMailboxPatch(draftRow, patch);
-				if (requested && !("error" in requested)) {
-					const target = decodeMailboxRef(requested.targetId);
-					adoptSent = target?.kind === "role" && target.role === "sent";
+			try {
+				const [draftRow] = await loadMessages(ctx, [item.draftId]);
+				if (!draftRow || !draftRow.mailboxId) {
+					notUpdated[item.draftId] = { type: "notFound" };
+					continue;
 				}
-			}
-			if (adoptSent) {
-				if (item.jobExists) {
-					await ctx.db.update(outboundJobs).set({ messageId: item.draftId }).where(eq(outboundJobs.id, item.submissionId));
+				let adoptSent = false;
+				if (invalidEmailUpdateProperties(patch, item.draftId).length === 0) {
+					const requested = parseMailboxPatch(draftRow, patch);
+					if (requested && !("error" in requested)) {
+						const target = decodeMailboxRef(requested.targetId);
+						adoptSent = target?.kind === "role" && target.role === "sent";
+					}
 				}
-				const [sentRow] = await ctx.db.select().from(messages).where(eq(messages.id, item.sentId)).limit(1);
-				if (sentRow) {
-					// The draft's files are copies of what the send put on the sent row. Replace the draft's
-					// copies with the sent row's attachment rows instead of deleting them: shared download
-					// links, inline cid parts and read-receipt tracking rows point at those rows and keep
-					// working after the sent copy is folded away.
-					const draftFiles = await ctx.db
-						.select({ id: messageAttachments.id, r2Key: messageAttachments.r2Key })
-						.from(messageAttachments)
-						.where(eq(messageAttachments.messageId, item.draftId));
-					await ctx.db.batch([
-						ctx.db.update(messages).set({
-							status: "sent",
-							direction: "outbound",
-							privateDraft: false,
-							read: true,
-							providerMessageId: sentRow.providerMessageId,
-							threadId: sentRow.threadId,
-							textBody: sentRow.textBody,
-							htmlBody: sentRow.htmlBody,
-							snippet: sentRow.snippet,
-							createdAt: sentRow.createdAt,
-						}).where(eq(messages.id, item.draftId)),
-						ctx.db.delete(messageAttachments).where(eq(messageAttachments.messageId, item.draftId)),
-						ctx.db.update(messageAttachments).set({ messageId: item.draftId }).where(eq(messageAttachments.messageId, sentRow.id)),
-						ctx.db.delete(messageTracking).where(eq(messageTracking.messageId, item.draftId)),
-						ctx.db.update(messageTracking).set({ messageId: item.draftId }).where(eq(messageTracking.messageId, sentRow.id)),
-					]);
-					await deleteUnreferencedObjects(ctx.env, ctx.db, draftFiles.map((file) => file.r2Key), {
-						attachmentIds: draftFiles.map((file) => file.id),
-					});
-					// The sent row itself is folded into the submitted draft; its files now belong to the draft.
-					await deleteMessageWithObjects(ctx.env, ctx.db, sentRow.id, sentRow.rawR2Key);
-				} else {
-					await ctx.db.update(messages).set({ status: "sent", direction: "outbound", privateDraft: false, read: true }).where(eq(messages.id, item.draftId));
+				if (adoptSent) {
+					if (item.jobExists) {
+						await ctx.db.update(outboundJobs).set({ messageId: item.draftId }).where(eq(outboundJobs.id, item.submissionId));
+					}
+					const [sentRow] = await ctx.db.select().from(messages).where(eq(messages.id, item.sentId)).limit(1);
+					if (sentRow) {
+						// The draft's files are copies of what the send put on the sent row. Replace the draft's
+						// copies with the sent row's attachment rows instead of deleting them: shared download
+						// links, inline cid parts and read-receipt tracking rows point at those rows and keep
+						// working after the sent copy is folded away.
+						const draftFiles = await ctx.db
+							.select({ id: messageAttachments.id, r2Key: messageAttachments.r2Key })
+							.from(messageAttachments)
+							.where(eq(messageAttachments.messageId, item.draftId));
+						await ctx.db.batch([
+							ctx.db.update(messages).set({
+								status: "sent",
+								direction: "outbound",
+								privateDraft: false,
+								read: true,
+								providerMessageId: sentRow.providerMessageId,
+								threadId: sentRow.threadId,
+								textBody: sentRow.textBody,
+								htmlBody: sentRow.htmlBody,
+								snippet: sentRow.snippet,
+								createdAt: sentRow.createdAt,
+							}).where(eq(messages.id, item.draftId)),
+							ctx.db.delete(messageAttachments).where(eq(messageAttachments.messageId, item.draftId)),
+							ctx.db.update(messageAttachments).set({ messageId: item.draftId }).where(eq(messageAttachments.messageId, sentRow.id)),
+							ctx.db.delete(messageTracking).where(eq(messageTracking.messageId, item.draftId)),
+							ctx.db.update(messageTracking).set({ messageId: item.draftId }).where(eq(messageTracking.messageId, sentRow.id)),
+						]);
+						await deleteUnreferencedObjects(ctx.env, ctx.db, draftFiles.map((file) => file.r2Key), {
+							attachmentIds: draftFiles.map((file) => file.id),
+						});
+						// The sent row itself is folded into the submitted draft; its files now belong to the draft.
+						await deleteMessageWithObjects(ctx.env, ctx.db, sentRow.id, sentRow.rawR2Key);
+					} else {
+						await ctx.db.update(messages).set({ status: "sent", direction: "outbound", privateDraft: false, read: true }).where(eq(messages.id, item.draftId));
+					}
 				}
+				const [rowAfter] = await loadMessages(ctx, [item.draftId]);
+				if (!rowAfter || !rowAfter.mailboxId) {
+					notUpdated[item.draftId] = { type: "notFound" };
+					continue;
+				}
+				const mailboxRows = await listJmapMailboxes(ctx);
+				const mailboxById = new Map(mailboxRows.map((mailbox) => [mailbox.id, mailbox]));
+				const result = await updateEmailRow(ctx, rowAfter, patch, {
+					accessible: new Set(mailboxRows.map((mailbox) => mailbox.id)),
+					writable: new Set(mailboxRows.filter((mailbox) => mailbox.permission !== "read_only").map((mailbox) => mailbox.id)),
+					manageable: new Set(mailboxRows.filter((mailbox) => mailbox.permission === "full_access").map((mailbox) => mailbox.id)),
+					mailboxById,
+					allowDraftSend: true,
+				});
+				if ("error" in result) notUpdated[item.draftId] = result.error;
+				else updated[item.draftId] = result.mailboxIds ? { mailboxIds: result.mailboxIds } : null;
+			} catch (error) {
+				console.error(`Submission Email update failed after sending ${item.draftId}`, error);
+				notUpdated[item.draftId] = { type: "serverFail", description: error instanceof Error ? error.message : "Could not update the Email" };
 			}
-			const [rowAfter] = await loadMessages(ctx, [item.draftId]);
-			if (!rowAfter || !rowAfter.mailboxId) {
-				notUpdated[item.draftId] = { type: "notFound" };
-				continue;
-			}
-			const mailboxRows = await listJmapMailboxes(ctx);
-			const mailboxById = new Map(mailboxRows.map((mailbox) => [mailbox.id, mailbox]));
-			const result = await updateEmailRow(ctx, rowAfter, patch, {
-				accessible: new Set(mailboxRows.map((mailbox) => mailbox.id)),
-				writable: new Set(mailboxRows.filter((mailbox) => mailbox.permission !== "read_only").map((mailbox) => mailbox.id)),
-				manageable: new Set(mailboxRows.filter((mailbox) => mailbox.permission === "full_access").map((mailbox) => mailbox.id)),
-				mailboxById,
-				allowDraftSend: true,
-			});
-			if ("error" in result) notUpdated[item.draftId] = result.error;
-			else updated[item.draftId] = result.mailboxIds ? { mailboxIds: result.mailboxIds } : null;
 		}
 	}
 
-	const newState = await getEmailState(ctx);
+	let newState = afterSubmitState;
+	try {
+		newState = await getEmailState(ctx);
+	} catch (error) {
+		console.error("Submission final state lookup failed after sending", error);
+	}
 	const implicitEmailSet = implicitRequested
 		? {
 			accountId: ctx.accountId,
