@@ -1,4 +1,4 @@
-import { CAPABILITY_CORE, CAPABILITY_LABELS, CAPABILITY_MAIL, CAPABILITY_SUBMISSION, LIMITS } from "./constants";
+import { CAPABILITY_CORE, CAPABILITY_LABELS, CAPABILITY_LABELS_DEPRECATED, CAPABILITY_MAIL, CAPABILITY_SERVER, CAPABILITY_SUBMISSION, LIMITS } from "./constants";
 import { JmapError } from "./errors";
 import { mailboxChanges, mailboxGet, mailboxQuery, mailboxSet } from "./mailboxes";
 import { labelChanges, labelGet, labelSet } from "./labels-methods";
@@ -39,7 +39,7 @@ const METHODS: Record<string, JmapMethodHandler> = {
 	"EmailSubmission/set": emailSubmissionSet,
 };
 
-export const SUPPORTED_CAPABILITIES = new Set([CAPABILITY_CORE, CAPABILITY_MAIL, CAPABILITY_SUBMISSION, CAPABILITY_LABELS]);
+export const SUPPORTED_CAPABILITIES = new Set([CAPABILITY_CORE, CAPABILITY_SERVER, CAPABILITY_MAIL, CAPABILITY_SUBMISSION, CAPABILITY_LABELS, CAPABILITY_LABELS_DEPRECATED]);
 
 /** Every IETF JMAP capability lives in this namespace, including optional extensions. */
 const JMAP_CAPABILITY_NAMESPACE = "urn:ietf:params:jmap:";

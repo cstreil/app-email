@@ -1,4 +1,5 @@
 import { markForwardDraft } from "@mailflare/plugin-sdk/host/lib/activity/record";
+import { saveDraftOrigin } from "@mailflare/plugin-sdk/host/lib/email/message-flags";
 import { NextResponse } from "next/server";
 import { and, desc, eq } from "drizzle-orm";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
@@ -54,20 +55,22 @@ async function postHandler(request: Request) {
 	if ("error" in sender) {
 		return NextResponse.json({ error: sender.error }, { status: 403 });
 	}
-	// Forwarding: the source must be readable by this user before its files are copied.
+	// Reply and forward carry the source message so sending can mark it, without guessing from the subject.
+	const sourceId = input.forwardOfMessageId ?? input.replyOfMessageId ?? null;
+	const originKind = input.forwardOfMessageId ? "forward" as const : "reply" as const;
 	let forwardSourceId: string | null = null;
-	if (input.forwardOfMessageId) {
+	if (sourceId) {
 		const [source] = await db
 			.select({ id: messages.id, userId: messages.userId, status: messages.status, privateDraft: messages.privateDraft, mailboxId: messages.mailboxId })
 			.from(messages)
-			.where(eq(messages.id, input.forwardOfMessageId))
+			.where(eq(messages.id, sourceId))
 			.limit(1);
 		const sourceAccess = source?.mailboxId ? await getMailboxAccessLevel(db, user, source.mailboxId) : null;
-		// Another user's draft in a shared mailbox is not readable by this user, so it cannot be forwarded either.
+		// Another user's draft in a shared mailbox is not readable by this user, so it cannot be replied to or forwarded either.
 		if (!source || !sourceAccess?.canRead || isOthersDraft(source, user.id)) {
 			return NextResponse.json({ error: "Message not found" }, { status: 404 });
 		}
-		forwardSourceId = source.id;
+		if (originKind === "forward") forwardSourceId = source.id;
 	}
 
 	const draftId = newId("msg");
@@ -95,6 +98,13 @@ async function postHandler(request: Request) {
 		threadId: input.threadId || null,
 	});
 
+	if (sourceId) {
+		try {
+			await saveDraftOrigin(db, draftId, sourceId, originKind);
+		} catch (error) {
+			console.error("Draft origin could not be stored", error);
+		}
+	}
 	const attachments = forwardSourceId ? await copyMessageAttachments(env, forwardSourceId, draftId) : [];
 	if (forwardSourceId) await markForwardDraft(env, draftId);
 	return NextResponse.json({ draft: { id: draftId, attachments } });

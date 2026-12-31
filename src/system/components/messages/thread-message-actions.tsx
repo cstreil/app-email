@@ -80,6 +80,7 @@ export function ThreadMessageActions({
 		setError(null);
 		try {
 			const prepared = prepareReplyDraft({
+				messageId: message.id,
 				mailboxId,
 				senderAddress: message.fromAddr,
 				ownAddress: replyFromAddress,

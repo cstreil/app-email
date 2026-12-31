@@ -150,7 +150,7 @@ export function MessageActions({
 	const trashLabel = canDeleteForever ? t("common.deleteForever") : t("actions.moveToTrash");
 
 	const { handleReply, pending: replyPending, error: replyError } = useReplyActions({
-		mailboxId, senderAddress, direction, subject, bodyText, bodyHtml, ownAddress, ownAddresses, message, messageMeta,
+		messageId, mailboxId, senderAddress, direction, subject, bodyText, bodyHtml, ownAddress, ownAddresses, message, messageMeta,
 	});
 
 	const shortcuts = useMemo(

@@ -18,6 +18,7 @@ import { getRequestLocale } from "@mailflare/plugin-sdk/host/lib/i18n/server";
 import { resolveUploadedRequest } from "@mailflare/plugin-sdk/host/lib/uploads/direct";
 import { recordForwardSent } from "@mailflare/plugin-sdk/host/lib/activity/record";
 import { appGate } from "@mailflare/plugin-sdk/host/lib/apps/gate";
+import { loadDraftOrigin, type MessageOrigin } from "@mailflare/plugin-sdk/host/lib/email/message-flags";
 
 async function postHandler(request: Request) {
 	const env = getEnv();
@@ -40,6 +41,7 @@ async function postHandler(request: Request) {
 		return NextResponse.json({ error: "Scheduled time has already passed" }, { status: 400 });
 	}
 
+	let origin: MessageOrigin | null = null;
 	// Files already stored on the draft (a forwarded message's attachments) ride
 	// along with whatever the composer uploaded in this request.
 	if (draftId) {
@@ -51,6 +53,11 @@ async function postHandler(request: Request) {
 		const [agent] = await db.select({ draftId: agentDraftMetadata.draftId }).from(agentDraftMetadata).where(eq(agentDraftMetadata.draftId, draftId)).limit(1);
 		if (agent) return NextResponse.json({ error: "Review and confirm this AI draft before sending" }, { status: 409 });
 		attachments.push(...(await loadMessageAttachmentRefs(env, draftId)));
+		try {
+			origin = await loadDraftOrigin(db, draftId);
+		} catch (error) {
+			console.error("Draft origin lookup failed", error);
+		}
 	}
 
 	try {
@@ -58,6 +65,7 @@ async function postHandler(request: Request) {
 			userId: user.id,
 			...parsed.data,
 			attachments,
+			origin,
 			publicOrigin: new URL(request.url).origin,
 			locale: await getRequestLocale(),
 		});

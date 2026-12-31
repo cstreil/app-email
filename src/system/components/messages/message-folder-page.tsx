@@ -49,6 +49,7 @@ import { MessageLabelsDialog } from "../labels/message-labels-dialog";
 import { useListFilter, withListFilter } from "./use-list-filter";
 import { SearchMark } from "../mail-search/search-mark";
 import { RowLabels } from "./row-labels";
+import { MessageFlagIcons } from "./message-flags";
 import { SenderAvatar } from "./sender-avatar";
 import { DATE_GROUP_LABEL_KEYS, groupMessageDate, type MessageDateGroupKey } from "./date-groups";
 import type { MessageFolderConfig, MessageFolderPageProps, MessageListRowProps, RowMessageAction, SelectedMessage } from "@mailflare/plugin-sdk/host/components/messages/types";
@@ -457,6 +458,7 @@ function MessageListRowComponent({
 						</span>
 						<span className="flex h-5 min-w-0 items-center gap-1.5 text-[13.5px] leading-5 tracking-[-0.002em] text-fg-secondary">
 							<span className="min-w-0 flex-1 truncate">{preview}</span>
+							<MessageFlagIcons answered={message.answered} forwarded={message.forwarded} className="text-fg-secondary" />
 							{message.hasAttachment && (
 								<span className="inline-flex shrink-0 items-center text-fg-secondary" title={t("list.attachment")} aria-label={t("list.attachment")} role="img">
 									<Paperclip size={14} aria-hidden="true" />
@@ -549,6 +551,7 @@ function MessageListRowComponent({
 						<PluginSlot name="mail.list.note" variant="popover" messageId={message.id} conversationKey={JSON.stringify([message.mailboxId, message.threadId ?? message.id])} count={message.noteCount} preview={message.notePreview} />
 					) : null}
 					<span className={clsx("max-w-[62%] shrink-0 truncate text-sm tracking-[-0.003em] text-fg", unread ? "font-[550]" : "font-normal")}>{subject}</span>
+					<MessageFlagIcons answered={message.answered} forwarded={message.forwarded} className="self-center text-fg-secondary" />
 					<span className="min-w-0 flex-1 truncate text-[13.5px] tracking-[-0.002em] text-fg-secondary">{preview}</span>
 					{promotionChip}
 					{folderPlace && (

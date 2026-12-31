@@ -1,10 +1,10 @@
 import { aliasedTable, and, asc, desc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, ne, not, notInArray, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { dialectOf } from "@mailflare/plugin-sdk/host/db/introspect";
-import { labels, mailboxPromotionSettings, messageAttachments, messageLabels, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { labels, mailboxPromotionSettings, messageAttachments, messageFlags, messageLabels, messages } from "@mailflare/plugin-sdk/host/db/schema";
 import { inFolder, inSystemFolder } from "@mailflare/plugin-sdk/host/lib/messages/place";
 import { concatText, containsLike, escapeLike, inList, insensitiveLike as like, matchEverything, matchNothing } from "@mailflare/plugin-sdk/host/db/sql";
-import { KEYWORD_DRAFT, KEYWORD_FLAGGED, KEYWORD_PROMOTION, KEYWORD_SEEN } from "./constants";
+import { KEYWORD_ANSWERED, KEYWORD_DRAFT, KEYWORD_FLAGGED, KEYWORD_FORWARDED, KEYWORD_PROMOTION, KEYWORD_SEEN } from "./constants";
 import { invalidArguments, unsupportedFilter } from "./errors";
 import { normalizeMessageId } from "@mailflare/plugin-sdk/host/lib/email/threading";
 import { decodeMailboxRef, LABELLESS_STATUSES } from "./ids";
@@ -60,13 +60,20 @@ function labelKeywordCondition(keyword: string, present: boolean, table: Message
 	return present ? and(showsLabelsOf(table), has)! : or(not(showsLabelsOf(table)), not(has))!;
 }
 
-export function keywordCondition(keyword: string, present: boolean, table: MessagesTable = messages): SQL {
+export function keywordCondition(keyword: string, present: boolean, table: MessagesTable = messages, flagsAvailable = true): SQL {
 	const normalized = typeof keyword === "string" ? keyword.toLowerCase() : "";
 	switch (normalized) {
 		case KEYWORD_SEEN:
 			return present ? or(eq(table.read, true), eq(table.direction, "outbound"))! : and(eq(table.read, false), eq(table.direction, "inbound"))!;
 		case KEYWORD_FLAGGED:
 			return eq(table.starred, present);
+		case KEYWORD_ANSWERED:
+		case KEYWORD_FORWARDED: {
+			if (!flagsAvailable) return present ? matchNothing : matchEverything;
+			const column = normalized === KEYWORD_ANSWERED ? messageFlags.answered : messageFlags.forwarded;
+			const has = exists(sql`(SELECT 1 FROM ${messageFlags} WHERE ${messageFlags.messageId} = ${table.id} AND ${column})`);
+			return present ? has : not(has);
+		}
 		case KEYWORD_DRAFT: {
 			// A draft keeps its $draft keyword while it sits in Trash so it can be restored to Drafts.
 			const isDraft = or(inArray(table.status, ["draft", "template"]), and(eq(table.status, "trash"), eq(table.privateDraft, true)))!;
@@ -87,9 +94,9 @@ export function keywordCondition(keyword: string, present: boolean, table: Messa
 const threadPeer = aliasedTable(messages, "thread_peer");
 
 /** Whether another message of this one's thread (itself included) has, or lacks, the keyword. Other users' private drafts do not count: a reader must not learn they exist. */
-export function threadHasMessage(keyword: string, present: boolean, viewerId: string): SQL {
+export function threadHasMessage(keyword: string, present: boolean, viewerId: string, flagsAvailable = true): SQL {
 	return exists(
-		sql`(SELECT 1 FROM ${messages} AS ${threadPeer} WHERE ${threadPeer.mailboxId} = ${messages.mailboxId} AND coalesce(${threadPeer.threadId}, ${threadPeer.id}) = coalesce(${messages.threadId}, ${messages.id}) AND (${threadPeer.userId} = ${viewerId} OR NOT ${threadPeer.privateDraft}) AND ${keywordCondition(keyword, present, threadPeer)})`,
+		sql`(SELECT 1 FROM ${messages} AS ${threadPeer} WHERE ${threadPeer.mailboxId} = ${messages.mailboxId} AND coalesce(${threadPeer.threadId}, ${threadPeer.id}) = coalesce(${messages.threadId}, ${messages.id}) AND (${threadPeer.userId} = ${viewerId} OR NOT ${threadPeer.privateDraft}) AND ${keywordCondition(keyword, present, threadPeer, flagsAvailable)})`,
 	);
 }
 
@@ -167,7 +174,7 @@ function sizeCondition(value: unknown, field: string): number | undefined {
 	return value;
 }
 
-function conditionToSql(condition: FilterCondition, accessible: Set<string>, viewerId: string, dialect: Dialect): SQL[] {
+function conditionToSql(condition: FilterCondition, accessible: Set<string>, viewerId: string, dialect: Dialect, flagsAvailable: boolean): SQL[] {
 	for (const key of Object.keys(condition)) {
 		if (!SUPPORTED_CONDITIONS.has(key)) throw unsupportedFilter(`Unsupported filter condition: ${key}`);
 	}
@@ -187,12 +194,12 @@ function conditionToSql(condition: FilterCondition, accessible: Set<string>, vie
 	if (before) parts.push(lt(messages.createdAt, before));
 	const after = dateCondition(condition.after, "after");
 	if (after) parts.push(gte(messages.createdAt, after));
-	if (condition.hasKeyword !== undefined) parts.push(keywordCondition(requireKeyword(condition.hasKeyword, "hasKeyword"), true));
-	if (condition.notKeyword !== undefined) parts.push(keywordCondition(requireKeyword(condition.notKeyword, "notKeyword"), false));
+	if (condition.hasKeyword !== undefined) parts.push(keywordCondition(requireKeyword(condition.hasKeyword, "hasKeyword"), true, messages, flagsAvailable));
+	if (condition.notKeyword !== undefined) parts.push(keywordCondition(requireKeyword(condition.notKeyword, "notKeyword"), false, messages, flagsAvailable));
 	// RFC 8621 §4.4.1: the thread keyword conditions look at every message of the thread.
-	if (condition.someInThreadHaveKeyword !== undefined) parts.push(threadHasMessage(requireKeyword(condition.someInThreadHaveKeyword, "someInThreadHaveKeyword"), true, viewerId));
-	if (condition.allInThreadHaveKeyword !== undefined) parts.push(not(threadHasMessage(requireKeyword(condition.allInThreadHaveKeyword, "allInThreadHaveKeyword"), false, viewerId)));
-	if (condition.noneInThreadHaveKeyword !== undefined) parts.push(not(threadHasMessage(requireKeyword(condition.noneInThreadHaveKeyword, "noneInThreadHaveKeyword"), true, viewerId)));
+	if (condition.someInThreadHaveKeyword !== undefined) parts.push(threadHasMessage(requireKeyword(condition.someInThreadHaveKeyword, "someInThreadHaveKeyword"), true, viewerId, flagsAvailable));
+	if (condition.allInThreadHaveKeyword !== undefined) parts.push(not(threadHasMessage(requireKeyword(condition.allInThreadHaveKeyword, "allInThreadHaveKeyword"), false, viewerId, flagsAvailable)));
+	if (condition.noneInThreadHaveKeyword !== undefined) parts.push(not(threadHasMessage(requireKeyword(condition.noneInThreadHaveKeyword, "noneInThreadHaveKeyword"), true, viewerId, flagsAvailable)));
 	const from = textCondition(condition.from, "from");
 	if (from) parts.push(containsLike(messages.fromAddr, from));
 	const to = textCondition(condition.to, "to");
@@ -237,7 +244,7 @@ function conditionToSql(condition: FilterCondition, accessible: Set<string>, vie
 }
 
 /** FilterOperator trees become nested AND/OR/NOT; a bare condition is an AND of its fields. */
-export function filterToSql(filter: Filter | null | undefined, accessible: Set<string>, viewerId = "", dialect: Dialect = "sqlite"): SQL | undefined {
+export function filterToSql(filter: Filter | null | undefined, accessible: Set<string>, viewerId = "", dialect: Dialect = "sqlite", flagsAvailable = true): SQL | undefined {
 	if (filter === null || filter === undefined) return undefined;
 	if (typeof filter !== "object" || Array.isArray(filter)) throw invalidArguments("filter must be an object or null");
 	if ("operator" in filter) {
@@ -247,18 +254,18 @@ export function filterToSql(filter: Filter | null | undefined, accessible: Set<s
 		}
 		if (!Array.isArray(filter.conditions)) throw invalidArguments("conditions must be an array");
 		// An empty condition (`{}`) matches every email, so it stays a child instead of being dropped (RFC 8621 4.4.1).
-		const children = filter.conditions.map((child) => filterToSql(child, accessible, viewerId, dialect) ?? matchEverything);
+		const children = filter.conditions.map((child) => filterToSql(child, accessible, viewerId, dialect, flagsAvailable) ?? matchEverything);
 		if (children.length === 0) return undefined;
 		if (filter.operator === "AND") return and(...children);
 		if (filter.operator === "OR") return or(...children);
 		// RFC 8620 §5.5: NOT matches when none of its conditions match.
 		return not(or(...children)!);
 	}
-	const parts = conditionToSql(filter, accessible, viewerId, dialect);
+	const parts = conditionToSql(filter, accessible, viewerId, dialect, flagsAvailable);
 	return parts.length ? and(...parts) : undefined;
 }
 
-export function sortToSql(sort: Comparator[] | null | undefined, viewerId = "", dialect: Dialect = "sqlite"): SQL[] {
+export function sortToSql(sort: Comparator[] | null | undefined, viewerId = "", dialect: Dialect = "sqlite", flagsAvailable = true): SQL[] {
 	const comparators = sort && sort.length ? sort : [{ property: "receivedAt", isAscending: false }];
 	return comparators.map((item) => {
 		// RFC 8620 §5.5: isAscending defaults to true when omitted.
@@ -281,10 +288,10 @@ export function sortToSql(sort: Comparator[] | null | undefined, viewerId = "", 
 				const keyword = typeof item.keyword === "string" && item.keyword.length ? item.keyword : null;
 				if (!keyword) throw invalidArguments(`A keyword is required to sort by ${item.property}`);
 				const condition = item.property === "hasKeyword"
-					? keywordCondition(keyword, true)
+					? keywordCondition(keyword, true, messages, flagsAvailable)
 					: item.property === "allInThreadHaveKeyword"
-						? not(threadHasMessage(keyword, false, viewerId))
-						: threadHasMessage(keyword, true, viewerId);
+						? not(threadHasMessage(keyword, false, viewerId, flagsAvailable))
+						: threadHasMessage(keyword, true, viewerId, flagsAvailable);
 				return direction(sql`case when ${condition} then 1 else 0 end`);
 			}
 			default:

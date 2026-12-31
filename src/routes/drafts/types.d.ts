@@ -14,4 +14,6 @@ export type DraftPayload = {
 	threadId?: string | null;
 	/** Copy this message's attachments onto the new draft (forwarding). */
 	forwardOfMessageId?: string | null;
+	/** The message being replied to, so sending marks it answered. */
+	replyOfMessageId?: string | null;
 };

@@ -1,5 +1,6 @@
 import { definePlugin } from "@mailflare/plugin-sdk";
 import { incomingMail } from "./system/lib/incoming";
+import { EMAIL_APP_VERSION } from "./version";
 
 
 /**
@@ -8,7 +9,7 @@ import { incomingMail } from "./system/lib/incoming";
  */
 export default definePlugin({
 	id: "app-email",
-	version: "1.201.0",
+	version: EMAIL_APP_VERSION,
 	mailflare: ">=0.7.0",
 	name: "Email",
 	description: "Mailboxes, sending and receiving, the inbox, composer and mail settings.",

@@ -13,6 +13,7 @@ import { getDraftSender, userOwnsDraft } from "../utils";
 import { listMessageAttachments } from "@mailflare/plugin-sdk/host/lib/email/attachments";
 import { deleteMessageWithObjects } from "@mailflare/plugin-sdk/host/lib/email/message-cleanup";
 import { parseAgentScheduledAt } from "@mailflare/plugin-sdk/host/lib/agent/schedule";
+import { loadDraftOrigin, type MessageOrigin } from "@mailflare/plugin-sdk/host/lib/email/message-flags";
 import { appGate } from "@mailflare/plugin-sdk/host/lib/apps/gate";
 
 async function getHandler(request: Request, { params }: DraftRouteParams) {
@@ -28,7 +29,13 @@ async function getHandler(request: Request, { params }: DraftRouteParams) {
 
 	const attachments = await listMessageAttachments(env, id);
 	const [agent] = await db.select().from(agentDraftMetadata).where(eq(agentDraftMetadata.draftId, id)).limit(1);
-	return NextResponse.json({ draft: { ...draft, attachments, agent: agent ? { revision: agent.revision, origin: agent.origin, scheduledAt: agent.scheduledAt?.toISOString() ?? null } : null } });
+	let origin: MessageOrigin | null = null;
+	try {
+		origin = await loadDraftOrigin(db, id) ?? (agent?.sourceMessageId ? { messageId: agent.sourceMessageId, kind: "reply" as const } : null);
+	} catch (error) {
+		console.error("Draft origin lookup failed", error);
+	}
+	return NextResponse.json({ draft: { ...draft, attachments, origin, agent: agent ? { revision: agent.revision, origin: agent.origin, scheduledAt: agent.scheduledAt?.toISOString() ?? null } : null } });
 }
 
 async function patchHandler(request: Request, { params }: DraftRouteParams) {

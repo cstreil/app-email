@@ -1,4 +1,4 @@
-import { CAPABILITY_LABELS, LIMITS } from "./constants";
+import { CAPABILITY_LABELS, CAPABILITY_LABELS_DEPRECATED, LIMITS } from "./constants";
 import { invalidArguments } from "./errors";
 import { labelChangesSince } from "./changes";
 import { listAccessibleLabels, labelObject, findAccessibleLabel } from "./labels";
@@ -12,7 +12,7 @@ import type { JmapContext, JmapMethodHandler, JmapSetError } from "./types";
 const UNKNOWN_METHOD = { type: "unknownMethod", description: `This method needs the ${CAPABILITY_LABELS} capability` };
 
 function hasLabelsCapability(ctx: JmapContext): boolean {
-	return !!ctx.using?.includes(CAPABILITY_LABELS);
+	return !!ctx.using?.some((capability) => capability === CAPABILITY_LABELS || capability === CAPABILITY_LABELS_DEPRECATED);
 }
 
 const LABEL_PROPERTIES = new Set(["id", "mailboxId", "name", "color", "keyword", "sortOrder"]);

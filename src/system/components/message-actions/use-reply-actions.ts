@@ -8,6 +8,7 @@ import { prepareForwardDraft, prepareReplyDraft, getReplyRecipients, getReplyThr
 
 /** Reply, reply all and forward for the open message. */
 export function useReplyActions({
+	messageId,
 	mailboxId,
 	senderAddress,
 	direction,
@@ -42,6 +43,7 @@ export function useReplyActions({
 		setError(null);
 		try {
 			const prepared = prepareReplyDraft({
+				messageId,
 				mailboxId,
 				senderAddress,
 				ownAddress,
@@ -59,7 +61,7 @@ export function useReplyActions({
 		} catch (replyError) {
 			setError(replyError instanceof Error ? replyError.message : t("message.error.reply"));
 		}
-	}, [mailboxId, senderAddress, ownAddress, subject, bodyText, bodyHtml, sentAt, replyable, ownAddresses, openPreparedDraft, t]);
+	}, [messageId, mailboxId, senderAddress, ownAddress, subject, bodyText, bodyHtml, sentAt, replyable, ownAddresses, openPreparedDraft, t]);
 
 	function handleForward() {
 		if (!message || !messageMeta) return;

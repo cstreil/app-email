@@ -37,6 +37,7 @@ import { FailedDelivery } from "./failed-delivery";
 import { formatScheduledSendTime } from "@mailflare/plugin-sdk/host/components/messages/scheduled-send-utils";
 import { QuotedEmailToggle } from "./quoted-email-toggle";
 import { ThreadMessageActions } from "./thread-message-actions";
+import { MessageFlagIcons } from "./message-flags";
 import { MessageUnsubscribeButton } from "./unsubscribe-button";
 import { MessageDetailsPopover } from "./message-details-panel";
 import { SenderCheckNotice } from "./sender-check-notice";
@@ -466,6 +467,7 @@ function MessageDetailContent({ messageId }: { messageId: string }) {
                       )}
                     </p>
                     <div className="flex shrink-0 items-center gap-0.5">
+                      <MessageFlagIcons answered={message.answered} forwarded={message.forwarded} className="me-0.5" />
                       <Tooltip label={headerDateFull}>
                         <p className="whitespace-nowrap px-1 text-xs font-medium tabular-nums text-fg-muted">{headerDate}</p>
                       </Tooltip>
@@ -628,6 +630,7 @@ function MessageDetailContent({ messageId }: { messageId: string }) {
               <div className="mx-auto w-full max-w-[640px]">
                 <MessageReplyBar
                   key={message.id}
+                  messageId={message.id}
                   mailboxId={message.mailboxId}
                   senderAddress={message.fromAddr}
                   direction={message.direction}

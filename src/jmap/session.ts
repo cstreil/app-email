@@ -1,6 +1,7 @@
 import { jmapOrigin } from "@mailflare/plugin-sdk/host/lib/email/jmap-shared";
-import { CAPABILITY_CORE, CAPABILITY_LABELS, CAPABILITY_MAIL, CAPABILITY_SUBMISSION, LIMITS } from "./constants";
+import { CAPABILITY_CORE, CAPABILITY_LABELS, CAPABILITY_LABELS_DEPRECATED, CAPABILITY_MAIL, CAPABILITY_SERVER, CAPABILITY_SUBMISSION, LIMITS } from "./constants";
 import type { JmapContext } from "./types";
+import { EMAIL_APP_VERSION } from "../version";
 
 export { jmapOrigin, jmapSessionUrl } from "@mailflare/plugin-sdk/host/lib/email/jmap-shared";
 
@@ -19,9 +20,11 @@ export function buildSession(ctx: JmapContext, sessionState: string) {
 				maxObjectsInSet: LIMITS.maxObjectsInSet,
 				collationAlgorithms: ["i;ascii-casemap", "i;unicode-casemap"],
 			},
+			[CAPABILITY_SERVER]: { name: "Hyprflare", version: EMAIL_APP_VERSION },
 			[CAPABILITY_MAIL]: {},
 			[CAPABILITY_SUBMISSION]: {},
 			[CAPABILITY_LABELS]: {},
+			[CAPABILITY_LABELS_DEPRECATED]: {},
 		},
 		accounts: {
 			[ctx.accountId]: {
@@ -42,6 +45,7 @@ export function buildSession(ctx: JmapContext, sessionState: string) {
 						submissionExtensions: {},
 					},
 					[CAPABILITY_LABELS]: {},
+					[CAPABILITY_LABELS_DEPRECATED]: {},
 				},
 			},
 		},
@@ -49,6 +53,7 @@ export function buildSession(ctx: JmapContext, sessionState: string) {
 			[CAPABILITY_MAIL]: ctx.accountId,
 			[CAPABILITY_SUBMISSION]: ctx.accountId,
 			[CAPABILITY_LABELS]: ctx.accountId,
+			[CAPABILITY_LABELS_DEPRECATED]: ctx.accountId,
 		},
 		username: ctx.auth.email,
 		apiUrl: `${base}/api`,

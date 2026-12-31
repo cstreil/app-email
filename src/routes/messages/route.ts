@@ -23,6 +23,7 @@ import { decorateMessageList } from "@mailflare/plugin-sdk/host/lib/plugins/host
 import { summarizeNotesForRows } from "@mailflare/plugin-sdk/host/lib/notes/service";
 import { hasLabelId, inLabelView } from "@mailflare/plugin-sdk/host/lib/labels/conditions";
 import { labelsForRows } from "@mailflare/plugin-sdk/host/lib/labels/service";
+import { loadMessageFlags } from "@mailflare/plugin-sdk/host/lib/email/message-flags";
 import { inFolder, inSystemFolder, isInSystemFolder } from "@mailflare/plugin-sdk/host/lib/messages/place";
 import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 import { parseLimit, parseOffset } from "@mailflare/plugin-sdk/host/lib/api/query-params";
@@ -247,7 +248,7 @@ async function getHandler(request: Request) {
 			? inArray(messages.mailboxId, accessibleMailboxIds)
 			: eq(messages.userId, user.id);
 	// These enrichments depend only on the selected page, not on each other.
-	const [countRows, jobs, decorations, rowLabels, noteSummaries, contactMaps, attachmentRows] = await Promise.all([
+	const [countRows, jobs, decorations, rowLabels, noteSummaries, contactMaps, attachmentRows, rowFlags] = await Promise.all([
 		threadIds.length > 0
 			? selectInBatches(threadIds, (batch) => db
 				.select({
@@ -289,6 +290,7 @@ async function getHandler(request: Request) {
 			.select({ messageId: messageAttachments.messageId, type: messageAttachments.contentType, filename: messageAttachments.filename, disposition: messageAttachments.disposition })
 			.from(messageAttachments)
 			.where(inArray(messageAttachments.messageId, batch))),
+		loadMessageFlags(db, rows.map((row) => row.id)),
 	]);
 	const inviteMessageIds = new Set(attachmentRows.filter(isInviteAttachment).map((row) => row.messageId));
 	const attachmentMessageIds = new Set(attachmentRows.filter((row) => row.disposition === "attachment").map((row) => row.messageId));
@@ -312,7 +314,8 @@ async function getHandler(request: Request) {
 	// `Message.textBody`/`htmlBody` are optional on the wire type and the
 	// reading pane loads them from /api/messages/[id]/thread, so they are
 	// neither selected nor sent here.
-	const enrichedRows = rows.map(({ rawR2Key: _rawR2Key, ...message }) => {
+ 	const enrichedRows = rows.map(({ rawR2Key: _rawR2Key, ...message }) => {
+ 		const flags = rowFlags.get(message.id);
 		const threadStats = message.threadId ? threadCounts.get(message.threadId) : undefined;
 		const rowKey = message.threadId ?? message.id;
 		const folderUnread = scopedThreadCounts.get(rowKey)?.unread;
@@ -322,8 +325,10 @@ async function getHandler(request: Request) {
 		const rowMemberIds = threadMessageIds.get(message.threadId ?? message.id) ?? [message.id];
 		return {
 			...message,
-			snippet: message.snippet,
-			hasAttachment: rowMemberIds.some((id) => attachmentMessageIds.has(id)),
+ 			snippet: message.snippet,
+ 			answered: flags?.answered ?? false,
+ 			forwarded: flags?.forwarded ?? false,
+ 			hasAttachment: rowMemberIds.some((id) => attachmentMessageIds.has(id)),
 			...(scheduledAtByMessageId.has(message.id) ? { scheduledAt: scheduledAtByMessageId.get(message.id) } : {}),
 			...(rowMemberIds.some((id) => inviteMessageIds.has(id)) ? { hasInvite: true } : {}),
 			...(decorations.has(message.id) ? { plugins: decorations.get(message.id) } : {}),

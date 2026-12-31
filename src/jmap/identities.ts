@@ -3,6 +3,7 @@ import { agentDraftMetadata, messageAttachments, messages, messageTracking, outb
 import { sendEmail } from "@mailflare/plugin-sdk/host/lib/email/send";
 import { SuppressedRecipientError, suppressedSubmissionError } from "@mailflare/plugin-sdk/host/lib/deliverability/suppression-utils";
 import { loadMessageAttachmentRefs } from "@mailflare/plugin-sdk/host/lib/email/attachments";
+import { loadDraftOrigin, type MessageOrigin } from "@mailflare/plugin-sdk/host/lib/email/message-flags";
 import { deleteMessageWithObjects } from "@mailflare/plugin-sdk/host/lib/email/message-cleanup";
 import { selectInBatches } from "@mailflare/plugin-sdk/host/lib/db-params";
 import { deleteUnreferencedObjects } from "@mailflare/plugin-sdk/host/lib/drive/shared-objects";
@@ -164,6 +165,12 @@ export const emailSubmissionSet: JmapMethodHandler = async (ctx, args) => {
 			const resolvedThreadId = draft.threadId ?? await resolveReplyDraftThread(ctx, identity.mailboxId, draft.inReplyTo, draft.references);
 			const threadId = resolvedThreadId ?? draft.id;
 			const sendAt = new Date().toISOString();
+			let origin: MessageOrigin | null = null;
+			try {
+				origin = await loadDraftOrigin(ctx.db, draft.id);
+			} catch (error) {
+				console.error("Draft origin lookup failed", error);
+			}
 			const sendInput = {
 				userId: ctx.auth.userId,
 				from: identity.address,
@@ -178,6 +185,8 @@ export const emailSubmissionSet: JmapMethodHandler = async (ctx, args) => {
 				threadId: resolvedThreadId,
 				mailboxId: identity.mailboxId,
 				attachments,
+				origin,
+				allowedMailboxIds: ctx.auth.mailboxIds ?? undefined,
 				publicOrigin: ctx.origin,
 				jmapSubmission: { emailId: draft.id, identityId: value.identityId, threadId },
 			};

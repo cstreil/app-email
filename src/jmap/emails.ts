@@ -15,7 +15,8 @@ import { applySpamFeedback } from "@mailflare/plugin-sdk/host/lib/spam/service";
 import type { SessionUser } from "@mailflare/plugin-sdk/host/lib/auth/types";
 import type { MailboxAccessLevel } from "@mailflare/plugin-sdk/host/lib/mailboxes/types";
 import { setMessageLabels } from "@mailflare/plugin-sdk/host/lib/labels/service";
-import { KEYWORD_FLAGGED, KEYWORD_SEEN, LIMITS } from "./constants";
+import { KEYWORD_ANSWERED, KEYWORD_FLAGGED, KEYWORD_FORWARDED, KEYWORD_SEEN, LIMITS } from "./constants";
+import { loadMessageFlags, loadMessageFlagsFor, messageFlagsAvailable, setMessageFlags, type MessageFlags } from "@mailflare/plugin-sdk/host/lib/email/message-flags";
 import { JmapError, invalidArguments } from "./errors";
 import { decodeBlobId, decodeMailboxRef } from "./ids";
 import { parseMailboxPatch, planMailboxMove } from "./mailbox-patch";
@@ -145,10 +146,11 @@ export const emailGet: JmapMethodHandler = async (ctx, args) => {
 	const attachments = await loadAttachmentsByMessage(ctx, rows.map((row) => row.id));
 	const promotionModes = await promotionModesOf(ctx, rows);
 	const labelKeywords = !properties || properties.includes("keywords") ? await labelKeywordsForMessages(ctx, rows.map((row) => row.id)) : undefined;
+	const flags = !properties || properties.includes("keywords") ? await loadMessageFlags(ctx.db, rows.map((row) => row.id)) : undefined;
 	const found = new Set<string>();
 	const list = rows.map((row) => {
 		found.add(row.id);
-		const full = buildEmailObject(row, attachments.get(row.id) ?? [], { fetchBodies, maxBodyValueBytes, promotionModes, labelKeywords: labelKeywords?.get(row.id) });
+		const full = buildEmailObject(row, attachments.get(row.id) ?? [], { fetchBodies, maxBodyValueBytes, promotionModes, labelKeywords: labelKeywords?.get(row.id), flags: flags?.get(row.id) });
 		if (!properties) return full;
 		const picked: Record<string, unknown> = { id: row.id };
 		for (const key of properties) {
@@ -177,10 +179,12 @@ export const emailQuery: JmapMethodHandler = async (ctx, args) => {
 	validateEmailQueryArguments(args);
 	const { ids: accessibleIds, condition } = await scope(ctx);
 	const dialect = dialectOf(ctx.env.DB);
-	const filter = filterToSql(args.filter as Filter | null | undefined, new Set(accessibleIds), ctx.auth.userId, dialect);
+	const usesFlags = /\$(?:answered|forwarded)\b/i.test(JSON.stringify([args.filter ?? null, args.sort ?? null]));
+	const flagsAvailable = !usesFlags || await messageFlagsAvailable(ctx.db);
+	const filter = filterToSql(args.filter as Filter | null | undefined, new Set(accessibleIds), ctx.auth.userId, dialect, flagsAvailable);
 	const where = filter ? and(condition, filter) : condition;
 	const sort = args.sort as Comparator[] | null | undefined;
-	const order = [...sortToSql(sort, ctx.auth.userId, dialect), tieBreakToSql(sort)];
+	const order = [...sortToSql(sort, ctx.auth.userId, dialect, flagsAvailable), tieBreakToSql(sort)];
 	const collapse = !!args.collapseThreads;
 	const limit = Math.min(Math.max(Number(args.limit ?? LIMITS.maxQueryLimit), 0), LIMITS.maxQueryLimit);
 	let position = Number(args.position ?? 0);
@@ -328,7 +332,9 @@ async function createDraft(ctx: JmapContext, value: Record<string, unknown>, wri
 	const keywords = parseKeywordInput(value.keywords);
 	if ("error" in keywords) return { error: keywords.error };
 	const { system, labels: labelKeywords } = splitKeywords(keywords.keywords);
-	const limit = keywordLimitError({ direction: "outbound", status: "draft", category: null }, system.has(KEYWORD_SEEN), system.has(KEYWORD_FLAGGED), labelKeywords.length);
+	const answered = system.has(KEYWORD_ANSWERED);
+	const forwarded = system.has(KEYWORD_FORWARDED);
+	const limit = keywordLimitError({ direction: "outbound", status: "draft", category: null }, system.has(KEYWORD_SEEN), system.has(KEYWORD_FLAGGED), labelKeywords.length, answered, forwarded);
 	if (limit) return { error: limit };
 	const from = (value.from as EmailAddressObject[] | undefined)?.[0]?.email;
 	if (!from) return { error: { type: "invalidProperties", properties: ["from"] } };
@@ -441,6 +447,7 @@ async function createDraft(ctx: JmapContext, value: Record<string, unknown>, wri
 		providerMessageId: null,
 		rawR2Key: null,
 	});
+	if (answered || forwarded) await setMessageFlags(ctx.db, id, { answered, forwarded }, { answered: false, forwarded: false });
 
 	if (uploads.length) {
 		try {
@@ -568,10 +575,12 @@ export async function updateEmailRow(
 		}
 	}
 	let labelChange: LabelKeywordPlan | null = null;
+	let currentFlags: MessageFlags = { answered: false, forwarded: false };
 	if (keywordUpdate) {
 		const currentLabels = await labelsOfMessage(ctx, row.id, row.mailboxId);
 		const mailbox = env.mailboxById.get(row.mailboxId)!;
-		const planned = await planKeywordUpdate(ctx, row, keywordUpdate, mailbox, currentLabels);
+		currentFlags = await loadMessageFlagsFor(ctx.db, row.id);
+		const planned = await planKeywordUpdate(ctx, row, keywordUpdate, mailbox, currentLabels, currentFlags);
 		if ("error" in planned) return planned;
 		labelChange = planned;
 	}
@@ -589,6 +598,12 @@ export async function updateEmailRow(
 	if (labelChange?.starred !== undefined) set.starred = labelChange.starred;
 	if (move) Object.assign(set, move.set);
 	if (Object.keys(set).length) await ctx.db.update(messages).set(set).where(eq(messages.id, row.id));
+	if (labelChange && (labelChange.answered !== undefined || labelChange.forwarded !== undefined)) {
+		await setMessageFlags(ctx.db, row.id, {
+			...(labelChange.answered !== undefined ? { answered: labelChange.answered } : {}),
+			...(labelChange.forwarded !== undefined ? { forwarded: labelChange.forwarded } : {}),
+		}, currentFlags);
+	}
 	if (labelChange && (labelChange.addLabelIds.length || labelChange.removeLabelIds.length)) {
 		await setMessageLabels(ctx.db, [row.id], { add: labelChange.addLabelIds, remove: labelChange.removeLabelIds });
 	}
@@ -630,6 +645,7 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 				maxBodyValueBytes: 0,
 				promotionModes: await promotionModesOf(ctx, [row]),
 				labelKeywords: (await labelKeywordsForMessages(ctx, [row.id])).get(row.id),
+				flags: (await loadMessageFlags(ctx.db, [row.id])).get(row.id),
 			})
 			: { id: result.id };
 	}
@@ -747,7 +763,9 @@ async function importEmail(
 				break;
 		}
 	}
-	const limit = keywordLimitError({ direction, status, category: null }, system.has(KEYWORD_SEEN), system.has(KEYWORD_FLAGGED), labelKeywords.length);
+	const answered = system.has(KEYWORD_ANSWERED);
+	const forwarded = system.has(KEYWORD_FORWARDED);
+	const limit = keywordLimitError({ direction, status, category: null }, system.has(KEYWORD_SEEN), system.has(KEYWORD_FLAGGED), labelKeywords.length, answered, forwarded);
 	if (limit) return { error: limit };
 
 	const blob = typeof value.blobId === "string" ? decodeBlobId(value.blobId) : null;
@@ -813,6 +831,7 @@ async function importEmail(
 		rawR2Key: null,
 		createdAt: parseReceivedAt(value.receivedAt) ?? parsed.date ?? new Date(),
 	});
+	if (answered || forwarded) await setMessageFlags(ctx.db, id, { answered, forwarded }, { answered: false, forwarded: false });
 
 	// Nothing may be left half-imported, so the row and the bytes go together.
 	let rawR2Key: string | null = null;
@@ -866,6 +885,7 @@ export const emailImport: JmapMethodHandler = async (ctx, args) => {
 			maxBodyValueBytes: 0,
 			promotionModes: await promotionModesOf(ctx, [row]),
 			labelKeywords: (await labelKeywordsForMessages(ctx, [row.id])).get(row.id),
+			flags: (await loadMessageFlags(ctx.db, [row.id])).get(row.id),
 		});
 		created[creationId] = { id: object.id, blobId: object.blobId, threadId: object.threadId, size: object.size };
 	}

@@ -43,6 +43,8 @@
 			"mailboxes",
 			"message_action_undo_claims",
 			"message_attachments",
+			"message_draft_origins",
+			"message_flags",
 			"message_labels",
 			"messages",
 			"outbound_jobs",

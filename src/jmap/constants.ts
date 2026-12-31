@@ -1,7 +1,10 @@
 export const CAPABILITY_CORE = "urn:ietf:params:jmap:core";
 export const CAPABILITY_MAIL = "urn:ietf:params:jmap:mail";
 export const CAPABILITY_SUBMISSION = "urn:ietf:params:jmap:submission";
-export const CAPABILITY_LABELS = "https://streil.me/jmap/labels";
+export const CAPABILITY_SERVER = "https://hyprflare.app/jmap/server";
+export const CAPABILITY_LABELS = "https://hyprflare.app/jmap/labels";
+/** Deprecated former name of CAPABILITY_LABELS; still advertised and accepted with the same meaning. */
+export const CAPABILITY_LABELS_DEPRECATED = "https://streil.me/jmap/labels";
 
 export const LIMITS = {
 	// A Vercel function refuses request bodies over 4.5 MB, and JMAP clients upload straight to the app.

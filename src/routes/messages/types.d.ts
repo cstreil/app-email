@@ -2,7 +2,10 @@ import type { getTableColumns, SQL } from "drizzle-orm";
 import type { AppDatabase } from "@mailflare/plugin-sdk/host/db";
 import type { messages } from "@mailflare/plugin-sdk/host/db/schema";
 
-export type ListMessage = Omit<typeof messages.$inferSelect, "textBody" | "htmlBody">;
+export type ListMessage = Omit<typeof messages.$inferSelect, "textBody" | "htmlBody"> & {
+	answered?: boolean;
+	forwarded?: boolean;
+};
 
 export type MessageListColumns = Omit<ReturnType<typeof getTableColumns<typeof messages>>, "textBody" | "htmlBody">;
 
