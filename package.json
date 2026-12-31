@@ -218,7 +218,7 @@
 		"needs": {
 			"spam-filter": "email-spamml@0.2.1"
 		},
-		"sdk": "^1.4.0",
+		"sdk": "^1.5.0",
 		"isolated": true,
 		"dataRemoval": "empty",
 		"repository": "cstreil/app-email"

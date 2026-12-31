@@ -5,6 +5,7 @@ import { EMAIL_APP_OFF_REASON, isEmailAppOn } from "@mailflare/plugin-sdk/host/l
 import { forwardMessage, resolveIncomingMail } from "./incoming";
 import { inboundAttachmentLimitReasonFromRaw } from "@mailflare/plugin-sdk/host/lib/email/inbound-attachments";
 import { storeRawToR2, type InboundQueueMessage } from "@mailflare/plugin-sdk/host/lib/email/inbound";
+import { readCloudflareHeaderMap } from "@mailflare/plugin-sdk/host/lib/email/provider-trace";
 
 
 /** Largest raw message the platform may hand over; larger mail is rejected so the sender can send a link instead. */
@@ -69,7 +70,7 @@ export async function handleIncomingMail(env: CloudflareEnv, message: IncomingMa
 			from: message.from,
 			to: message.to,
 			rawR2Key,
-			headers: headerMap,
+			headers: readCloudflareHeaderMap(raw, headerMap),
 		};
 		await env.INBOUND_QUEUE.send(payload);
 	} catch (err) {

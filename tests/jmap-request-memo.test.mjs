@@ -62,7 +62,10 @@ test("a write after cached reads still reports the state it moved to", async (t)
 	assert.equal(set.oldState, first.state);
 	assert.notEqual(set.newState, set.oldState);
 	assert.equal(last.state, set.newState);
-	assert.equal(response.sessionState, set.newState);
+	assert.match(response.sessionState, /^[a-f0-9]{64}$/);
+	assert.notEqual(response.sessionState, set.newState, "the session state is metadata, not the mail state");
+	const again = await processRequest({ ...ctx, memo: undefined }, { using: [], methodCalls: [["Mailbox/get", {}, "d"]] });
+	assert.equal(again.sessionState, response.sessionState, "the session state is stable across requests");
 	assert.ok(last.list.some((mailbox) => mailbox.name === "Projects"), "the read after the write sees the new folder");
 });
 

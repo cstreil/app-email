@@ -223,9 +223,10 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 		// A decline removes the event, so the calendar link hides at once; anything else keeps it.
 		if (!intent.counter && intent.response === "declined") setEventId(null);
 		const actionWord = intent.counter ? t("invite.proposalSent") : actionLabel(intent.response);
+		const replyTarget = intent.sendReply ? currentInvite.organizer?.trim() : undefined;
 		const toastId = toast(() => (
 			<span className="flex items-center gap-2">
-				<span>{actionWord} —</span>
+				<span>{actionWord}{replyTarget ? ` → ${replyTarget}` : ""} —</span>
 				<button type="button" onClick={undoSend} className="font-semibold text-blue-700 hover:underline">{t("invite.undo")}</button>
 			</span>
 		), { duration: SEND_DELAY_MS });
@@ -347,7 +348,9 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 		: `${formatUserDate(start, { dateStyle: "full" })} • ${formatUserDate(start, { timeStyle: "short" })} – ${formatUserDate(end, formatUserDate(start, { dateStyle: "full" }) === formatUserDate(end, { dateStyle: "full" }) ? { timeStyle: "short" } : { dateStyle: "medium", timeStyle: "short" })}`;
 
 	const choiceKey = { accepted: "invite.choice.accepted", tentative: "invite.choice.tentative", declined: "invite.choice.declined" }[dialogChoice] as Parameters<typeof t>[0];
-	const sendLabel = dialogNotify ? t("invite.sendChoice", { choice: t(choiceKey) }) : t("invite.saveQuietly");
+	const sendLabel = dialogNotify
+		? `${t("invite.sendChoice", { choice: t(choiceKey) })}${currentInvite.organizer?.trim() ? ` → ${currentInvite.organizer.trim()}` : ""}`
+		: t("invite.saveQuietly");
 	const organizer = currentInvite.organizer?.toLowerCase() ?? null;
 	const statusLabel = (status: string) => status === "ACCEPTED" ? t("invite.acceptedLabel") : status === "DECLINED" ? t("invite.declinedLabel") : status === "TENTATIVE" ? t("invite.maybe") : t("invite.needsConfirmation");
 	const people = [

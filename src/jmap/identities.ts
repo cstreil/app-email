@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import { agentDraftMetadata, messageAttachments, messages, messageTracking, outboundJobs } from "@mailflare/plugin-sdk/host/db/schema";
 import { sendEmail } from "@mailflare/plugin-sdk/host/lib/email/send";
 import { SuppressedRecipientError, suppressedSubmissionError } from "@mailflare/plugin-sdk/host/lib/deliverability/suppression-utils";
+import { readOutboundRecipientRefusal, recipientRefusedSubmissionError } from "@mailflare/plugin-sdk/host/lib/email/outbound-failure";
 import { loadMessageAttachmentRefs } from "@mailflare/plugin-sdk/host/lib/email/attachments";
 import { loadDraftOrigin, type MessageOrigin } from "@mailflare/plugin-sdk/host/lib/email/message-flags";
 import { deleteMessageWithObjects } from "@mailflare/plugin-sdk/host/lib/email/message-cleanup";
@@ -219,6 +220,11 @@ export const emailSubmissionSet: JmapMethodHandler = async (ctx, args) => {
 		} catch (error) {
 			if (error instanceof SuppressedRecipientError) {
 				notCreated[creationId] = suppressedSubmissionError(error, [draft.toAddr, draft.ccAddr, draft.bccAddr]);
+				continue;
+			}
+			const refusal = readOutboundRecipientRefusal(error);
+			if (refusal) {
+				notCreated[creationId] = recipientRefusedSubmissionError(refusal, [draft.toAddr, draft.ccAddr, draft.bccAddr]);
 				continue;
 			}
 			notCreated[creationId] = { type: "forbidden", description: error instanceof Error ? error.message : "Send failed" };

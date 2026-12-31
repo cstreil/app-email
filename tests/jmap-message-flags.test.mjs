@@ -223,7 +223,7 @@ test("old database without the flags table keeps Email, query and draft creation
 
 test("the server capability names Hyprflare and the Email app version; both labels names work", async (t) => {
 	const { env, db } = await setup(t);
-	const session = app.buildSession({ env, db, accountId: "delegate", origin: "http://localhost", createdIds: {}, auth: { userId: "delegate", email: "delegate@example.com", user: { id: "delegate", email: "delegate@example.com", role: "user" }, scopes: ["jmap"], mailboxIds: null } }, "s");
+	const session = await app.buildSession({ env, db, accountId: "delegate", origin: "http://localhost", createdIds: {}, auth: { userId: "delegate", email: "delegate@example.com", user: { id: "delegate", email: "delegate@example.com", role: "user" }, scopes: ["jmap"], mailboxIds: null } }, "s");
 	assert.deepEqual(session.capabilities[app.CAPABILITY_SERVER], { name: "Hyprflare", version: packageVersion });
 	assert.equal(app.SUPPORTED_CAPABILITIES.has(app.CAPABILITY_SERVER), true);
 	for (const capability of [app.CAPABILITY_LABELS, app.CAPABILITY_LABELS_DEPRECATED, app.CAPABILITY_SERVER]) {

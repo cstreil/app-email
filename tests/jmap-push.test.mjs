@@ -89,6 +89,16 @@ test("a real client sequence: session, mailboxes, query, move, undo, label, chan
 	assert.equal(session.accounts.delegate.accountCapabilities["urn:ietf:params:jmap:mail"].maxMailboxesPerEmail, 1);
 	assert.equal(session.accounts.delegate.accountCapabilities["urn:ietf:params:jmap:mail"].maxMailboxDepth, 11);
 	assert.equal(session.capabilities["https://streil.me/jmap/labels"] != null, true);
+	// The real Contacts area registers through jmap.areas and uses the same host.
+	assert.equal(session.capabilities["urn:ietf:params:jmap:contacts"] != null, true);
+	assert.equal(session.accounts.delegate.accountCapabilities["urn:ietf:params:jmap:contacts"].maxAddressBooksPerCard, 1);
+	const book = await fixture.one("AddressBook/get", {});
+	assert.equal(book.list.length, 1);
+	assert.equal(book.list[0].id, "card-delegate");
+	const createdCard = await fixture.one("ContactCard/set", { create: { c1: { name: { full: "Ada Lovelace" }, emails: { e1: { address: "ada@example.net" } } } } });
+	assert.ok(createdCard.created.c1.id);
+	const card = await fixture.one("ContactCard/get", { ids: [createdCard.created.c1.id] });
+	assert.equal(card.list[0].emails.e1.address, "ada@example.net");
 
 	const mailboxes = await fixture.one("Mailbox/get", {});
 	const folder = mailboxes.list.find((item) => item.id === FOLDER);
@@ -140,12 +150,13 @@ test("a real client sequence: session, mailboxes, query, move, undo, label, chan
 	await stream.close();
 });
 
-test("the event source respects types: Label only when asked, and default types exclude it", async (t) => {
+test("the event source respects types: Label only when asked, and default types include visible areas", async (t) => {
 	const fixture = await setup(t);
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const defaults = await fixture.open("ping=0");
 	const defaultEvent = parseEvent(await defaults.next());
-	assert.deepEqual(Object.keys(defaultEvent.data.changed.delegate).sort(), ["Email", "Mailbox", "Thread"]);
+	assert.deepEqual(Object.keys(defaultEvent.data.changed.delegate).sort(), ["AddressBook", "ContactCard", "Email", "Mailbox", "Thread"]);
+	assert.equal("Label" in defaultEvent.data.changed.delegate, false);
 	await defaults.close();
 
 	const onlyEmail = await fixture.open("types=Email&ping=0");
@@ -165,7 +176,7 @@ test("the event source respects types: Label only when asked, and default types 
 
 	const all = await fixture.open("types=*&ping=0");
 	const allEvent = parseEvent(await all.next());
-	assert.deepEqual(Object.keys(allEvent.data.changed.delegate).sort(), ["Email", "Label", "Mailbox", "Thread"]);
+	assert.deepEqual(Object.keys(allEvent.data.changed.delegate).sort(), ["AddressBook", "ContactCard", "Email", "Label", "Mailbox", "Thread"]);
 	await all.close();
 
 	// A label change reaches the event source within a poll; default clients get no Label key.

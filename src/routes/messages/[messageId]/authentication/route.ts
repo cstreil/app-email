@@ -1,13 +1,14 @@
 import { eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
-import { domains, mailboxes, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { messages } from "@mailflare/plugin-sdk/host/db/schema";
 import { getCurrentUser } from "@mailflare/plugin-sdk/host/lib/auth/cookies";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { getEmailAddress } from "@mailflare/plugin-sdk/host/lib/email/address";
 import { isOthersDraft } from "@mailflare/plugin-sdk/host/lib/email/draft-access";
 import { readCloudflareAuthentication, readSesAuthentication } from "@mailflare/plugin-sdk/host/lib/email/provider-trace";
 import { getMailboxAccessLevel } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
+import { listMailboxReceivingProviders } from "@mailflare/plugin-sdk/host/lib/mailboxes/domain-addresses";
 import { isOffWorkers } from "@mailflare/plugin-sdk/host/lib/runtime";
 import type { MessageAuthenticationResponse } from "@mailflare/plugin-sdk/host/lib/email/authentication-types";
 import type { MessageAuthenticationRouteParams } from "./types";
@@ -55,12 +56,12 @@ async function getHandler(request: Request, { params }: MessageAuthenticationRou
 	if (!object) return unavailable("unavailable");
 	const raw = await object.arrayBuffer();
 	const fromAddress = getEmailAddress(message.fromAddr);
-	// Imported mail and self-hosted SMTP keep whatever headers the sender wrote.
-	const receivedByWorker = !isOffWorkers(env) && message.rawR2Key.startsWith("inbound/");
+	const providers = await listMailboxReceivingProviders(db, [message.mailboxId]);
+	// Imported mail and self-hosted SMTP keep whatever headers the sender wrote. A mailbox that receives on
+	// several domains is trusted only when every one of them receives through the provider in question.
+	const receivedByWorker = !isOffWorkers(env) && message.rawR2Key.startsWith("inbound/") && providers.length > 0 && providers.every((provider) => provider === "cloudflare");
 	// An SES trace counts only where SES (directly or through Resend) is what receives for the mailbox.
-	const [domain] = await db.select({ receivingProvider: domains.receivingProvider }).from(mailboxes)
-		.innerJoin(domains, eq(domains.id, mailboxes.domainId)).where(eq(mailboxes.id, message.mailboxId)).limit(1);
-	const receivedBySes = message.rawR2Key.startsWith("inbound/") && (domain?.receivingProvider === "ses" || domain?.receivingProvider === "resend");
+	const receivedBySes = message.rawR2Key.startsWith("inbound/") && providers.length > 0 && providers.every((provider) => provider === "ses" || provider === "resend");
 	const authentication = (receivedBySes ? readSesAuthentication(raw, fromAddress) : null)
 		?? (receivedByWorker ? readCloudflareAuthentication(raw, fromAddress) : null);
 	if (!authentication) return unavailable("untrusted");

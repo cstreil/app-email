@@ -43,7 +43,7 @@ async function setup(t, { permission = "full_access", extra = "", mailboxIds = n
 
 test("the session reports the real mailbox limits and the labels capability in both capabilities objects", async (t) => {
 	const { ctx } = await setup(t, { permission: "read_only" });
-	const session = app.buildSession(ctx(), "state-1");
+	const session = await app.buildSession(ctx(), "state-1");
 	assert.equal(session.capabilities[app.CAPABILITY_LABELS] != null, true);
 	assert.equal(session.accounts.delegate.accountCapabilities[app.CAPABILITY_LABELS] != null, true);
 	assert.equal(session.primaryAccounts[app.CAPABILITY_LABELS], "delegate");

@@ -2,7 +2,8 @@ import { and, asc, eq, inArray } from "drizzle-orm";
 import { folders, mailboxes } from "@mailflare/plugin-sdk/host/db/schema";
 import { listAccessibleMailboxes } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 import { isMissingColumnError } from "@mailflare/plugin-sdk/host/lib/database-errors";
-import { getMailboxDomainAddresses } from "@mailflare/plugin-sdk/host/lib/mailboxes/domain-addresses";
+import { getMailboxDomainAddresses, listMailboxReceivingProviders } from "@mailflare/plugin-sdk/host/lib/mailboxes/domain-addresses";
+import { TRUSTED_AUTHSERV_ID } from "@mailflare/plugin-sdk/host/lib/spam/analyzers/authentication";
 import type { AccessibleMailbox, JmapContext } from "./types";
 
 /** Every Mailflare mailbox the key's user can read, in a JMAP-shaped record. */
@@ -21,17 +22,51 @@ export function listJmapMailboxes(ctx: JmapContext): Promise<AccessibleMailbox[]
 }
 
 async function loadJmapMailboxes(ctx: JmapContext): Promise<AccessibleMailbox[]> {
-	const rows = await listAccessibleMailboxes(ctx.db, ctx.auth.user);
+	const rows = await listAccessibleMailboxes(ctx.db, ctx.auth.user, { receivingProvider: true });
 	return rows.filter((row) => !ctx.auth.mailboxIds || ctx.auth.mailboxIds.includes(row.id)).map((row) => ({
 		id: row.id,
 		userId: row.userId,
+		domainId: row.domainId,
+		useAllDomains: row.useAllDomains,
 		localPart: row.localPart,
 		hostname: row.hostname,
+		receivingProvider: row.receivingProvider ?? "cloudflare",
 		displayName: row.displayName,
 		permission: row.permission,
 		type: row.type,
 		isPrimary: row.isPrimary,
 	}));
+}
+
+/**
+ * `mx.cloudflare.net` when every domain that delivers into the mailboxes this
+ * key can see receives through Cloudflare: the mailboxes' own domains and their
+ * enabled alias domains. Otherwise null. Uses the memoized mailbox list; a
+ * failure only hides the field and never fails the session.
+ */
+export async function jmapAuthservId(ctx: JmapContext): Promise<string | null> {
+	const memo = ctx.memo === null ? null : (ctx.memo ??= {});
+	if (memo?.authservId) return memo.authservId;
+	const pending = loadJmapAuthservId(ctx);
+	if (memo) {
+		memo.authservId = pending;
+		pending.catch(() => {
+			if (memo.authservId === pending) memo.authservId = undefined;
+		});
+	}
+	return pending;
+}
+
+async function loadJmapAuthservId(ctx: JmapContext): Promise<string | null> {
+	try {
+		const mailboxes = await listJmapMailboxes(ctx);
+		if (!mailboxes.length) return null;
+		const providers = await listMailboxReceivingProviders(ctx.db, mailboxes.map((mailbox) => mailbox.id));
+		return providers.length > 0 && providers.every((provider) => provider === "cloudflare") ? TRUSTED_AUTHSERV_ID : null;
+	} catch (error) {
+		console.error("JMAP authservId check failed", error);
+		return null;
+	}
 }
 
 export async function listAccessibleMailboxIdSet(ctx: JmapContext): Promise<Set<string>> {

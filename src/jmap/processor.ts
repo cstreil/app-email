@@ -1,14 +1,16 @@
+import type { JmapAreaAdapter, JmapAreaMethod } from "@mailflare/plugin-sdk/host/lib/jmap/area";
 import { CAPABILITY_CORE, CAPABILITY_LABELS, CAPABILITY_LABELS_DEPRECATED, CAPABILITY_MAIL, CAPABILITY_SERVER, CAPABILITY_SUBMISSION, LIMITS } from "./constants";
 import { JmapError } from "./errors";
 import { mailboxChanges, mailboxGet, mailboxQuery, mailboxSet } from "./mailboxes";
 import { labelChanges, labelGet, labelSet } from "./labels-methods";
 import { emailChanges, emailGet, emailImport, emailQuery, emailQueryChanges, emailSet, emailUnsupported, searchSnippetGet, threadChanges, threadGet } from "./emails";
 import { emailSubmissionChanges, emailSubmissionGet, emailSubmissionQuery, emailSubmissionSet, identityChanges, identityGet, identitySet } from "./identities";
-import { getEmailState } from "./state";
+import { areaContext, loadJmapAreas } from "./areas";
+import { buildSession } from "./session";
 import { isArgumentObject, resolveCreatedIds, resolveReferences, responseMap, validateSetArguments } from "./request-utils";
 import type { JmapContext, JmapInvocation, JmapMethodHandler, JmapRequest, JmapResponse } from "./types";
 
-const METHODS: Record<string, JmapMethodHandler> = {
+const MAIL_METHODS: Record<string, JmapMethodHandler> = {
 	"Core/echo": async (_ctx, args) => args,
 	"Mailbox/get": mailboxGet,
 	"Mailbox/query": mailboxQuery,
@@ -68,19 +70,81 @@ function describeCall(name: string, args: Record<string, unknown>, ms: number) {
 	};
 }
 
+type Dispatch = {
+	areaByMethod: Map<string, { area: JmapAreaAdapter; handler: JmapAreaMethod }>;
+};
+
+const reportedCollisions = new Set<string>();
+
+/** Merge every loaded area's methods. Mail wins on a collision; an area collision is reported and the first area wins. */
+function buildDispatch(adapters: readonly JmapAreaAdapter[]): Dispatch {
+	const areaByMethod: Dispatch["areaByMethod"] = new Map();
+	for (const adapter of adapters) {
+		let methods: Record<string, JmapAreaMethod>;
+		try {
+			methods = adapter.methods ?? {};
+		} catch (error) {
+			console.error(`JMAP area ${adapter.area} methods failed to load`, error);
+			continue;
+		}
+		for (const [name, handler] of Object.entries(methods)) {
+			if (Object.hasOwn(MAIL_METHODS, name)) {
+				if (!reportedCollisions.has(name)) {
+					reportedCollisions.add(name);
+					console.error(`JMAP method collision: ${name} is a mail method; area ${adapter.area} is ignored`);
+				}
+				continue;
+			}
+			if (areaByMethod.has(name)) {
+				if (!reportedCollisions.has(name)) {
+					reportedCollisions.add(name);
+					console.error(`JMAP method collision: ${name} is provided by more than one area; keeping ${areaByMethod.get(name)!.area.area}`);
+				}
+				continue;
+			}
+			areaByMethod.set(name, { area: adapter, handler });
+		}
+	}
+	return { areaByMethod };
+}
+
+/** Drop rejected promise values so the next read-only call retries them. */
+function dropRejectedMemo(memo: Record<string, unknown>): void {
+	for (const [key, value] of Object.entries(memo)) {
+		if (!value || typeof value !== "object" || typeof (value as PromiseLike<unknown>).then !== "function") continue;
+		Promise.resolve(value).catch(() => {
+			if (memo[key] === value) delete memo[key];
+		});
+	}
+}
+
 export async function processRequest(ctx: JmapContext, request: JmapRequest): Promise<JmapResponse> {
 	const responses: JmapInvocation[] = [];
 	ctx.using = request.using;
 	ctx.createdIds = Object.assign(responseMap<string>(), ctx.createdIds, request.createdIds ?? {});
 	const startedAt = Date.now();
 	const calls: ReturnType<typeof describeCall>[] = [];
+	const adapters = await loadJmapAreas(ctx);
+	const dispatch = buildDispatch(adapters);
+	const capabilities = new Map<JmapAreaAdapter, Promise<Record<string, unknown> | null>>();
+	const resolvedCapabilities = new Map<JmapAreaAdapter, Record<string, unknown> | null>();
+	const capabilityOf = (adapter: JmapAreaAdapter): Promise<Record<string, unknown> | null> => {
+		let pending = capabilities.get(adapter);
+		if (!pending) {
+			pending = adapter.accountCapability(areaContext(ctx, adapter, null));
+			capabilities.set(adapter, pending);
+			void pending.then((value) => resolvedCapabilities.set(adapter, value), () => undefined);
+		}
+		return pending;
+	};
 
 	for (const [name, rawArgs, callId] of request.methodCalls) {
 		const callStartedAt = Date.now();
 		const readOnly = READ_ONLY_METHOD.test(name);
 		if (!readOnly) ctx.memo = undefined;
-		const handler = Object.hasOwn(METHODS, name) ? METHODS[name] : undefined;
-		if (!handler) {
+		const mailHandler = Object.hasOwn(MAIL_METHODS, name) ? MAIL_METHODS[name] : undefined;
+		const areaMethod = mailHandler ? undefined : dispatch.areaByMethod.get(name);
+		if (!mailHandler && !areaMethod) {
 			responses.push(["error", { type: "unknownMethod" }, callId]);
 			continue;
 		}
@@ -94,7 +158,29 @@ export async function processRequest(ctx: JmapContext, request: JmapRequest): Pr
 			if (name.endsWith("/get") && Array.isArray(args.ids) && args.ids.length > LIMITS.maxObjectsInGet) {
 				throw new JmapError("requestTooLarge");
 			}
-			const result = await handler(readOnly ? ctx : { ...ctx, memo: null }, args);
+			let result: Awaited<ReturnType<JmapMethodHandler>>;
+			if (mailHandler) {
+				result = await mailHandler(readOnly ? ctx : { ...ctx, memo: null }, args);
+			} else {
+				const { area, handler } = areaMethod!;
+				if (!(await capabilityOf(area))) {
+					responses.push(["error", { type: "accountNotSupportedByMethod" }, callId]);
+					continue;
+				}
+				let areaMemo: Record<string, unknown> | null = null;
+				if (readOnly) {
+					const memo = (ctx.memo ??= {});
+					const memos = (memo.areas ??= {});
+					areaMemo = (memos[area.area] ??= {});
+				}
+				const areaCtx = areaContext(ctx, area, areaMemo);
+				try {
+					if (readOnly && area.beforeRead) await area.beforeRead(areaCtx);
+					result = await handler(areaCtx, args);
+				} finally {
+					if (areaMemo) dropRejectedMemo(areaMemo);
+				}
+			}
 			calls.push(describeCall(name, args, Date.now() - callStartedAt));
 			if ("type" in result && typeof result.type === "string" && !("accountId" in result) && !("list" in result)) {
 				responses.push(["error", result, callId]);
@@ -123,14 +209,21 @@ export async function processRequest(ctx: JmapContext, request: JmapRequest): Pr
 
 	if (request.methodCalls.some(([name]) => !READ_ONLY_METHOD.test(name))) ctx.memo = undefined;
 	const stateStartedAt = Date.now();
-	const state = await sessionState(ctx);
+	const state = await sessionState(ctx, adapters, resolvedCapabilities);
 	const totalMs = Date.now() - startedAt;
 	if (totalMs >= SLOW_REQUEST_MS) console.log("JMAP slow request", JSON.stringify({ totalMs, stateMs: Date.now() - stateStartedAt, calls }));
 	return { methodResponses: responses, createdIds: Object.keys(ctx.createdIds).length ? { ...ctx.createdIds } : undefined, sessionState: state };
 }
 
-export async function sessionState(ctx: JmapContext): Promise<string> {
-	return getEmailState(ctx);
+/** The RFC 8620 §2 Session state hash. No mail or area change-log query runs for it. */
+export async function sessionState(
+	ctx: JmapContext,
+	adapters?: readonly JmapAreaAdapter[],
+	knownCapabilities?: ReadonlyMap<JmapAreaAdapter, Record<string, unknown> | null>,
+): Promise<string> {
+	const areas = adapters ?? (await loadJmapAreas(ctx));
+	const session = await buildSession(ctx, "", areas, knownCapabilities);
+	return String(session.state);
 }
 
 export function validateRequest(body: unknown): JmapRequest {

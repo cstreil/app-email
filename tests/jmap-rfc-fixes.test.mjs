@@ -397,7 +397,7 @@ test("a sendAt or envelope hold the server cannot do is refused, not ignored", a
 	const cancel = await fixture.one("EmailSubmission/set", { update: { [fixture.sends[0]?.jobId ?? "none"]: { undoStatus: "canceled" } } }, ctx);
 	assert.equal(cancel.notUpdated[fixture.sends[0]?.jobId ?? "none"].type, "cannotUnsend");
 
-	const session = app.buildSession(ctx, "s");
+	const session = await app.buildSession(ctx, "s");
 	assert.equal(session.accounts.delegate.accountCapabilities["urn:ietf:params:jmap:submission"].maxDelayedSend, 0);
 	const past = await fixture.one("EmailSubmission/set", { create: { s4: {
 		emailId: draft.id,
@@ -609,7 +609,7 @@ test("EventSource and apiUrl share the Authorization authentication and query to
 		body: JSON.stringify({ using: ["urn:ietf:params:jmap:core"], methodCalls: [["Core/echo", { ok: true }, "c"]] }),
 	}), fixture.env);
 	assert.equal(api.status, 200);
-	const session = app.buildSession(ctx, "s");
+	const session = await app.buildSession(ctx, "s");
 	assert.match(session.eventSourceUrl, /\?types=\{types\}&closeafter=\{closeafter\}&ping=\{ping\}$/);
 	assert.equal(session.eventSourceUrl.includes("token"), false);
 });

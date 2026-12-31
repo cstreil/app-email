@@ -5,7 +5,7 @@ import { domains } from "@mailflare/plugin-sdk/host/db/schema";
 import { normalizeEmailAddress } from "@mailflare/plugin-sdk/host/lib/email/address";
 import { inboundAttachmentLimitReasonFromRaw } from "@mailflare/plugin-sdk/host/lib/email/inbound-attachments";
 import { intakeIncomingMail } from "./intake";
-import { readHeaderMap, readSesTrace } from "@mailflare/plugin-sdk/host/lib/email/provider-trace";
+import { readHeaderMap, readSesTrace, stripUntrustedProviderHeaders } from "@mailflare/plugin-sdk/host/lib/email/provider-trace";
 import type { ProviderVerdicts } from "@mailflare/plugin-sdk/host/lib/spam/types";
 
 export const MAX_PROVIDER_MESSAGE_BYTES = 25 * 1024 * 1024;
@@ -25,12 +25,15 @@ export async function intakeProviderMail(
 	if (input.raw.byteLength > MAX_PROVIDER_MESSAGE_BYTES) return { delivered: 0, dropped: "Message exceeds the 25 MiB receiving limit" };
 	const limit = await inboundAttachmentLimitReasonFromRaw(input.raw);
 	if (limit) return { delivered: 0, dropped: limit };
-	const trace = readSesTrace(input.raw);
+	// Only SES and Resend write the SES trace headers; another connector's sender could copy them.
+	const trace = input.provider === "ses" || input.provider === "resend" ? readSesTrace(input.raw) : {};
 	const verdicts = input.verdicts ?? trace.verdicts;
 	if (verdicts?.virus?.toUpperCase() === "FAIL") return { delivered: 0, dropped: "Message failed the virus scan" };
 
 	// Providers that give no header map (Resend, or SES with a truncated list) still get the plain headers read from the message.
-	const headers = input.headers ?? readHeaderMap(input.raw);
+	// Authentication headers are not trusted here: SES results travel in input.verdicts or the SES trace, and every other
+	// header may have been written by the connector or the sender.
+	const headers = stripUntrustedProviderHeaders(input.headers ?? readHeaderMap(input.raw));
 	const db = getDb(env);
 	let delivered = 0;
 	for (const recipient of [...new Set(input.recipients.map(normalizeEmailAddress).filter(Boolean))]) {

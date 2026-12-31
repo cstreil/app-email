@@ -4,6 +4,7 @@ import { requireUser } from "@mailflare/plugin-sdk/host/lib/auth/cookies";
 import { sendEmailSchema } from "@mailflare/plugin-sdk/host/lib/validators";
 import { sendEmail } from "@mailflare/plugin-sdk/host/lib/email/send";
 import { SuppressedRecipientError, suppressedRecipientBody } from "@mailflare/plugin-sdk/host/lib/deliverability/suppression-utils";
+import { readOutboundRecipientRefusal, RECIPIENT_REFUSED_CODE } from "@mailflare/plugin-sdk/host/lib/email/outbound-failure";
 import { isPastSchedule, parseSendRequest } from "./utils";
 import { RequestBodyTooLargeError } from "@mailflare/plugin-sdk/host/lib/http/errors";
 import { requestBodyLimit } from "@mailflare/plugin-sdk/host/lib/email/attachment-limits";
@@ -73,6 +74,8 @@ async function postHandler(request: Request) {
 		return NextResponse.json(result);
 	} catch (err) {
 		if (err instanceof SuppressedRecipientError) return NextResponse.json(suppressedRecipientBody(err), { status: 422 });
+		const refusal = readOutboundRecipientRefusal(err);
+		if (refusal) return NextResponse.json({ error: refusal.message, code: RECIPIENT_REFUSED_CODE, addresses: refusal.addresses }, { status: 422 });
 		const message = err instanceof Error ? err.message : "Send failed";
 		return NextResponse.json({ error: message }, { status: getSendErrorStatus(message) });
 	}

@@ -273,7 +273,10 @@ export async function processInboundMessage(
 		await storeMessageAttachments(env, messageId, parsed.attachments);
 		if (status !== "spam" && status !== "trash") {
 			try {
-				await registerInboundInvite(env, { userId: decision.mailbox.userId, mailboxId: decision.mailbox.mailboxId, messageId, senderAddress: fromAddr, attachments: parsed.attachments });
+				await registerInboundInvite(env, {
+					userId: decision.mailbox.userId, mailboxId: decision.mailbox.mailboxId, messageId, senderAddress: fromAddr, attachments: parsed.attachments,
+					dmarc: readTrustedDmarcResult(payload.headers, payload.verdicts),
+				});
 			} catch (error) {
 				// Calendar owns the invitation tables; after its data was removed an invitation is just a message.
 				if (!isMissingTableError(error)) throw error;

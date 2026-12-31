@@ -13,7 +13,7 @@ after(() => rmSync(outDir, { recursive: true, force: true }));
 await build({
 	stdin: {
 		contents: [
-			`export { readSesAuthentication, readSesTrace } from "./src/lib/email/provider-trace";`,
+			`export { readCloudflareAuthentication, readCloudflareHeaderMap, readSesAuthentication, readSesTrace, stripUntrustedProviderHeaders } from "./src/lib/email/provider-trace";`,
 			`export { getSenderWarning } from "./extensions/plugin-app-email/src/system/components/messages/message-details-utils";`,
 		].join("\n"),
 		resolveDir: root,
@@ -131,6 +131,46 @@ From: no-reply@example.com
 
 Body`);
 	assert.equal(provider.readSesAuthentication(otherProvider, "no-reply@example.com"), null);
+});
+
+test("a Cloudflare header map keeps the topmost provider and transport headers and drops sender-written copies", () => {
+	const withTrace = raw(`Received: from mail.example.com (mail.example.com [203.0.113.5]) by mx.cloudflare.net with ESMTPS id abc; Tue, 01 Dec 2026 10:00:00 +0000
+Received-SPF: pass (mx.cloudflare.net: domain of example.com designates 203.0.113.5 as permitted sender) client-ip=203.0.113.5;
+Return-Path: <bounce@example.com>
+Authentication-Results: mx.cloudflare.net; spf=pass; dmarc=pass header.from=example.com
+Received: from attacker.example ([198.51.100.9]) by evil.example; Tue, 01 Dec 2026 10:00:00 +0000
+Received-SPF: fail
+Return-Path: <forged@evil.example>
+Authentication-Results: mx.cloudflare.net; spf=fail; dmarc=fail header.from=example.com
+X-SES-Receipt: forged
+From: Example <news@example.com>
+
+Body`);
+	const map = provider.readCloudflareHeaderMap(withTrace, {
+		from: "Example <news@example.com>", subject: "Hi",
+		received: "from attacker.example ([198.51.100.9]) by evil.example",
+		"received-spf": "fail", "return-path": "<forged@evil.example>",
+		"authentication-results": "mx.cloudflare.net; dmarc=fail", "x-ses-receipt": "forged",
+	});
+	assert.match(map.received, /by mx\.cloudflare\.net/);
+	assert.match(map.received, /203\.0\.113\.5/);
+	assert.doesNotMatch(map.received, /attacker|198\.51\.100\.9/);
+	assert.match(map["received-spf"], /^pass /);
+	assert.equal(map["return-path"], "<bounce@example.com>");
+	assert.equal(map["authentication-results"], "mx.cloudflare.net; spf=pass; dmarc=pass header.from=example.com");
+	assert.equal(map.subject, "Hi");
+	assert.equal(map["x-ses-receipt"], undefined);
+	const authentication = provider.readCloudflareAuthentication(withTrace, "news@example.com");
+	assert.ok(authentication);
+	assert.equal(authentication.dmarc.status, "PASS");
+	assert.equal(authentication.spf.status, "PASS");
+
+	const otherProvider = raw(`Authentication-Results: amazonses.com; dmarc=pass
+From: Example <news@example.com>
+
+Body`);
+	assert.equal(provider.readCloudflareHeaderMap(otherProvider, { "authentication-results": "mx.cloudflare.net; dmarc=pass" })["authentication-results"], undefined);
+	assert.deepEqual(provider.stripUntrustedProviderHeaders({ subject: "Hi", "x-ses-spam-verdict": "PASS", "arc-authentication-results": "x" }), { subject: "Hi" });
 });
 
 test("the existing SES trace keeps the same verdicts and sender IP", () => {

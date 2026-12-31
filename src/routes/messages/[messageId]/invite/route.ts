@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, or } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { calendarEvents, messages } from "@mailflare/plugin-sdk/host/db/schema";
@@ -8,13 +8,16 @@ import type { ApiAuthResult } from "@mailflare/plugin-sdk/host/lib/api/key-auth-
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { buildCounterIcs, buildReplyIcs, buildReplyText, parseCounterProposal, parseInvite, type InviteResponse, type ParsedInvite } from "@mailflare/plugin-sdk/host/lib/calendar/invite";
 import { findInviteAttachment, MAX_INVITE_BYTES } from "@mailflare/plugin-sdk/host/lib/calendar/invite-attachment";
-import { addExcludedOccurrence, normalizeInviteSender, planInviteAnswer } from "@mailflare/plugin-sdk/host/lib/calendar/invite-rules";
-import { inviteEventId, inviteEventValues, recipientInviteTimeZone, sameInviteSender, upsertEventOverride } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
+import { addExcludedOccurrence, normalizeInviteSender, planInviteAnswer, senderMayChangeInviteEvent, singleCalendarAddress } from "@mailflare/plugin-sdk/host/lib/calendar/invite-rules";
+import { findEventByUid, inviteEventId, inviteEventValues, listOwnAddresses, recipientInviteTimeZone, storedOrganizer, upsertEventOverride } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
 import { hasValidSessionMutationOrigin } from "@mailflare/plugin-sdk/host/lib/auth/origin";
 import { getEmailAddress, splitEmailAddressList } from "@mailflare/plugin-sdk/host/lib/email/address";
 import { getAttachmentForUser, listMessageAttachments } from "@mailflare/plugin-sdk/host/lib/email/attachments";
 import { sendEmail } from "@mailflare/plugin-sdk/host/lib/email/send";
+import { readCloudflareAuthentication, readSesAuthentication } from "@mailflare/plugin-sdk/host/lib/email/provider-trace";
 import { getMailboxAccessLevel } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
+import { listMailboxReceivingProviders } from "@mailflare/plugin-sdk/host/lib/mailboxes/domain-addresses";
+import { isOffWorkers } from "@mailflare/plugin-sdk/host/lib/runtime";
 import { getRequestTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import type { InviteRouteParams } from "./types";
 import { appGate } from "@mailflare/plugin-sdk/host/lib/apps/gate";
@@ -48,6 +51,30 @@ async function inviteZone(db: ReturnType<typeof getDb>, request: Request, user: 
 
 const UNREADABLE = { error: "This invitation could not be read" };
 
+/** The receiving side's DMARC verdict for an invitation message, from spam analysis or its provider trace. */
+async function messageDmarc(env: CloudflareEnv, db: ReturnType<typeof getDb>, message: typeof messages.$inferSelect): Promise<"pass" | "fail" | undefined> {
+	let signalResult: "pass" | "fail" | undefined;
+	try {
+		const signals = JSON.parse(message.spamSignals || "[]") as { id?: unknown }[];
+		if (signals.some((signal) => signal.id === "dmarc_failed")) signalResult = "fail";
+		else if (signals.some((signal) => signal.id === "dmarc_passed")) signalResult = "pass";
+	} catch { /* no signals */ }
+	if (signalResult === "fail") return "fail";
+	if (!message.rawR2Key?.startsWith("inbound/") || !message.mailboxId) return signalResult;
+	const providers = await listMailboxReceivingProviders(db, [message.mailboxId]);
+	const receivedByWorker = !isOffWorkers(env) && providers.length > 0 && providers.every((provider) => provider === "cloudflare");
+	const receivedBySes = providers.length > 0 && providers.every((provider) => provider === "ses" || provider === "resend");
+	if (!receivedByWorker && !receivedBySes) return signalResult;
+	const object = await env.BUCKET?.get(message.rawR2Key, { range: { offset: 0, length: 64 * 1024 } });
+	if (!object) return signalResult;
+	const raw = await object.arrayBuffer();
+	const fromAddress = getEmailAddress(message.fromAddr);
+	const authentication = (receivedBySes ? readSesAuthentication(raw, fromAddress) : null)
+		?? (receivedByWorker ? readCloudflareAuthentication(raw, fromAddress) : null);
+	const status = authentication?.dmarc?.status?.toLowerCase();
+	return status === "pass" || status === "fail" ? status : signalResult;
+}
+
 /**
  * Who is answering: the dashboard session, or an API key with the calendar scope (read to look, write to
  * answer) that may also read the message's mailbox. A key needs the `send` scope for that mailbox before the
@@ -80,8 +107,8 @@ async function getHandler(request: Request, { params }: InviteRouteParams) {
 	const { invite, unreadable } = await loadInvite(env, user, messageId, () => inviteZone(db, request, user));
 	if (unreadable) return NextResponse.json({ invite: null, ...UNREADABLE }, { status: 422 });
 	if (!invite) return NextResponse.json({ invite: null });
-	const id = await inviteEventId(user.id, invite.uid);
-	const [existing] = await db.select({ id: calendarEvents.id, responseStatus: calendarEvents.responseStatus, updatedAt: calendarEvents.updatedAt }).from(calendarEvents).where(and(eq(calendarEvents.id, id), eq(calendarEvents.userId, user.id))).limit(1);
+	const found = await findEventByUid(db, user.id, invite.uid);
+	const existing = found?.event ?? null;
 	// The answer is kept on the message so it survives a decline, which removes the event from the calendar.
 	const [stored] = await db.select({ inviteResponse: messages.inviteResponse }).from(messages).where(eq(messages.id, messageId)).limit(1);
 	const saved = stored?.inviteResponse ?? existing?.responseStatus ?? null;
@@ -124,16 +151,36 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 	const [message] = await db.select().from(messages).where(eq(messages.id, messageId)).limit(1);
 	if (!message) return NextResponse.json({ error: "Message not found" }, { status: 404 });
 
-	const id = await inviteEventId(user.id, invite.uid);
+	const dmarc = await messageDmarc(env, db, message);
+	if (dmarc === "fail") return NextResponse.json({ error: "This invitation failed sender authentication" }, { status: 409 });
+	const found = await findEventByUid(db, user.id, invite.uid);
+	const existing = found?.event ?? null;
+	const id = existing?.id ?? await inviteEventId(user.id, invite.uid);
 	const where = and(eq(calendarEvents.id, id), eq(calendarEvents.userId, user.id));
-	const [existing] = await db.select().from(calendarEvents).where(where).limit(1);
 	const sender = normalizeInviteSender(message.fromAddr);
-	// An event already on the calendar can only be changed by a message from whoever created it.
-	if (existing && !sameInviteSender(existing, sender)) return NextResponse.json({ error: "This invitation does not come from the sender of the existing event" }, { status: 409 });
+	// An event already on the calendar can only be changed by a message from whoever created it, by the
+	// stored organizer or by the Apple relay whose ORGANIZER matches and whose DMARC passed.
+	if (found) {
+		const ownAddresses = await listOwnAddresses(db, user.id);
+		const actor = storedOrganizer(found.event, found.body, ownAddresses);
+		// A message with neither raw bytes nor spam analysis is legacy or seeded data: keep the old user-click
+		// behaviour. Newly received mail always has one of the two, so a relay still needs a passing result there.
+		const dmarcPassed = dmarc === "pass" || (!message.rawR2Key && !message.spamSignals);
+		if (!senderMayChangeInviteEvent({
+			sender: message.fromAddr, messageOrganizer: invite.organizer, dmarcPassed,
+			inviteSender: found.event.inviteSender, organizer: actor.organizer, organizerIsUser: actor.organizerIsUser,
+			ownAddresses: [...ownAddresses],
+		})) return NextResponse.json({ error: "This invitation does not come from the sender of the existing event" }, { status: 409 });
+	}
 	const plan = planInviteAnswer(invite, response, existing);
 	let eventId: string | null = null;
 	if (plan.action === "delete") {
-		await db.delete(calendarEvents).where(where);
+		// A CalDAV master's override rows hang off dav_object_id, not a foreign key, so remove them with it.
+		if (found && (found.body !== null || found.event.davObjectId === found.event.id)) {
+			await db.delete(calendarEvents).where(and(eq(calendarEvents.userId, user.id), or(eq(calendarEvents.id, id), eq(calendarEvents.davObjectId, id))));
+		} else {
+			await db.delete(calendarEvents).where(where);
+		}
 	} else if (plan.action === "exclude" && existing) {
 		await db.update(calendarEvents).set({ excludedOccurrences: addExcludedOccurrence(existing.excludedOccurrences, plan.occurrence), inviteSender: existing.inviteSender || sender, updatedAt: new Date() }).where(where);
 		eventId = existing.id;
@@ -152,7 +199,7 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 	} else {
 		const values = {
 			...inviteEventValues(invite, invite.timeZone ?? userZone, existing?.excludedOccurrences),
-			responseStatus: response, inviteMessageId: messageId, inviteSender: sender,
+			responseStatus: response, inviteMessageId: messageId, inviteSender: existing?.inviteSender || sender,
 		};
 		// The colour is chosen only when the row is created, so one the user changed is kept.
 		// The reminder is written once on insert, and on update only when the row has none.
@@ -168,16 +215,21 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 	}
 
 	let replySent = false;
-	// ORGANIZER is written by the sender, so it is trusted only when it is on the sender's own domain
-	// (a calendar service replying for its user, or a colleague). Otherwise the reply goes to the sender.
-	const SINGLE_ADDRESS = /^[^\s@<>",;()\\]+@[^\s@<>",;()\\]+$/;
-	const replySender = getEmailAddress(message.replyTo || message.fromAddr).trim().toLowerCase();
-	const organizer = invite.organizer?.trim().toLowerCase() ?? "";
-	const domainOf = (address: string) => address.slice(address.indexOf("@") + 1);
-	const replyTo = SINGLE_ADDRESS.test(organizer) && SINGLE_ADDRESS.test(replySender) && domainOf(organizer) === domainOf(replySender) ? organizer : replySender;
-	if (!SINGLE_ADDRESS.test(replyTo)) return NextResponse.json({ ok: true, eventId, replySent: false });
+	// RFC 6047 section 2.3: the reply goes to the ORGANIZER property of the invitation, on any domain
+	// (iCloud uses an @imip.me.com relay), never to the message sender or Reply-To as a fallback.
+	const replyTo = singleCalendarAddress(invite.organizer);
+	const invited = new Map<string, string>();
+	for (const attendee of invite.attendees) {
+		const key = normalizeInviteSender(attendee.email);
+		if (key && !invited.has(key)) invited.set(key, attendee.email);
+	}
+	const candidates: string[] = [];
+	for (const entry of [...splitEmailAddressList(message.toAddr), ...splitEmailAddressList(message.ccAddr ?? "")]) {
+		const address = getEmailAddress(entry).trim();
+		const exact = invited.get(address.toLowerCase());
+		if (exact && !candidates.some((candidate) => candidate.toLowerCase() === exact.toLowerCase())) candidates.push(exact);
+	}
 	if (sendReply && invite.method === "REQUEST" && message.mailboxId && replyTo && calendarKeyCanSendInvitations(key, message.mailboxId)) {
-		const candidates = [...splitEmailAddressList(message.toAddr), ...splitEmailAddressList(message.ccAddr ?? "")].map(getEmailAddress).filter(Boolean);
 		if (isCounter && !proposal) return NextResponse.json({ error: "Choose a valid proposed start and end" }, { status: 400 });
 		const counterProposal = isCounter ? proposal : null;
 		const verb = counterProposal ? "New time proposed" : { accepted: "Accepted", tentative: "Tentatively accepted", declined: "Declined" }[response];
@@ -194,17 +246,19 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 				await sendEmail(env, {
 					userId: user.id, mailboxId: message.mailboxId, from, to: [replyTo],
 					subject, text,
-					inReplyTo: message.providerMessageId, threadId: message.threadId,
+					inReplyTo: message.providerMessageId,
+					references: message.providerMessageId ? [message.providerMessageId] : undefined,
+					threadId: message.threadId,
 					attachments: [{ filename: counterProposal ? "counter.ics" : "reply.ics", type: `text/calendar; method=${counterProposal ? "COUNTER" : "REPLY"}; charset=utf-8`, content: new TextEncoder().encode(ics).buffer as ArrayBuffer }],
 				});
 				replySent = true;
 				break;
 			} catch (error) {
-				// This address may not be one the user can send from; try the next recipient address.
+				// This address may not be one the user can send from; try the next invited address.
 				lastError = error;
 			}
 		}
-		if (!replySent && candidates.length) console.error(`Invitation reply for ${messageId} failed from every recipient address`, lastError);
+		if (!replySent && candidates.length) console.error(`Invitation reply for ${messageId} failed from every invited address`, lastError);
 	}
 	return NextResponse.json({ ok: true, eventId, replySent });
 }

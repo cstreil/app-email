@@ -24,6 +24,13 @@ export type JmapMethodError = { type: string; description?: string; [key: string
 /** RFC 8620 §5.3 SetError: why one object in a /set or /import call was rejected. */
 export type JmapSetError = { type: string; properties?: string[]; description?: string };
 
+export type JmapMemo = {
+	mailboxes?: Promise<AccessibleMailbox[]>;
+	scope?: Promise<ChangeScope>;
+	authservId?: Promise<string | null>;
+	areas?: Record<string, Record<string, unknown>>;
+};
+
 export type JmapContext = {
 	env: CloudflareEnv;
 	db: AppDatabase;
@@ -38,7 +45,7 @@ export type JmapContext = {
 	 * Lookups shared by the read-only calls of one request. `null` while a
 	 * write runs, since it reads the state before and after its change.
 	 */
-	memo?: { mailboxes?: Promise<AccessibleMailbox[]>; scope?: Promise<ChangeScope> } | null;
+	memo?: JmapMemo | null;
 };
 
 export type JmapMethodHandler = (ctx: JmapContext, args: Record<string, unknown>) => Promise<Record<string, unknown> | JmapMethodError>;
@@ -54,8 +61,11 @@ export type SystemRole = "inbox" | "sent" | "drafts" | "archive" | "junk" | "tra
 export type AccessibleMailbox = {
 	id: string;
 	userId: string;
+	domainId: string;
+	useAllDomains: boolean;
 	localPart: string;
 	hostname: string;
+	receivingProvider: string;
 	displayName: string | null;
 	permission: "read_only" | "send_as" | "send_on_behalf" | "full_access";
 	type: "personal" | "shared";
