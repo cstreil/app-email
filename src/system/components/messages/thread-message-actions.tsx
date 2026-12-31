@@ -1,10 +1,12 @@
 "use client";
 
 import { createElement, useState } from "react";
-import { Ban, FileCode2, FolderMove, Forward, Mail, MailOpen, MoreHorizontal, Note, Reply, ReplyAll, Star } from "@mailflare/plugin-sdk/host/components/icons";
+import { Ban, FileCode2, FolderMove, Forward, Mail, MailOpen, MoreHorizontal, Note, Reply, ReplyAll, Route, Star } from "@mailflare/plugin-sdk/host/components/icons";
 import { useCompose } from "@mailflare/plugin-sdk/host/components/compose/compose-context";
 import { MessageSourceDialog } from "./message-source-dialog";
 import { getOwnAddressForMessage } from "../../lib/email/reader/utils";
+import { getEmailAddress } from "@mailflare/plugin-sdk/host/lib/email/address";
+import { useRuleDialogHost } from "./rule-dialog-host";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
 import { useSelectedMailbox } from "@mailflare/plugin-sdk/host/components/mailbox-provider";
 import { canLabelMailbox, canManageMailbox } from "@mailflare/plugin-sdk/host/lib/mailboxes/permissions";
@@ -48,6 +50,7 @@ export function ThreadMessageActions({
 	const [starred, setStarred] = useState(message.starred);
 	const [sourceOpen, setSourceOpen] = useState(false);
 	const [pending, setPending] = useState(false);
+	const ruleDialogHost = useRuleDialogHost();
 	const [error, setError] = useState<string | null>(null);
 	const canReplyAll = hasAdditionalRecipients(message, ownAddresses);
 	const moveActions = getMoveMessageActions(message.status, message.direction);
@@ -253,6 +256,13 @@ export function ThreadMessageActions({
 										))}
 									</DropdownMenuSubContent>
 								</DropdownMenuSub>
+							)}
+							{canManage && message.direction === "inbound" && mailboxId && (
+								<DropdownMenuItem icon={<Route size={16} />} onSelect={() => {
+									ruleDialogHost?.openCreateRule({ mailboxId, sender: getEmailAddress(message.fromAddr) || message.fromAddr });
+								}}>
+									{t("rules.create")}
+								</DropdownMenuItem>
 							)}
 							{canManage && message.direction === "inbound" && mailboxId && (
 								<>

@@ -48,6 +48,7 @@ import { MessageListRefreshButton } from "../../system/components/messages/messa
 import { useAppBadge } from "../../system/hooks/use-app-badge";
 import { UndoToasts } from "../../system/components/messages/undo-toasts";
 import { PromotionToast } from "../../system/components/messages/promotion-toast";
+import { RuleDialogHostProvider } from "../../system/components/messages/rule-dialog-host";
 
 const MAIL_LIST_SEGMENTS: Record<string, true> = {
 	inbox: true,
@@ -274,14 +275,16 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 		<AuthGuard>
 			<SidebarProvider mobileOverlay expandedWidth={208} collapsedWidth={0}>
 				<MailboxProvider>
-					<ComposeProvider>
-						<MailSearchProvider>
-							<ShortcutsProvider>
-								<RouteTitle />
-								<MailShell nav={<DashboardNav className="h-full" />}>{children}</MailShell>
-							</ShortcutsProvider>
-						</MailSearchProvider>
-					</ComposeProvider>
+					<RuleDialogHostProvider>
+						<ComposeProvider>
+							<MailSearchProvider>
+								<ShortcutsProvider>
+									<RouteTitle />
+									<MailShell nav={<DashboardNav className="h-full" />}>{children}</MailShell>
+								</ShortcutsProvider>
+							</MailSearchProvider>
+						</ComposeProvider>
+					</RuleDialogHostProvider>
 				</MailboxProvider>
 			</SidebarProvider>
 		</AuthGuard>

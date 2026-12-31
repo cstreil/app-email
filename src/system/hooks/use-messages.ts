@@ -162,6 +162,7 @@ function targetMembership(
 	const authoritative = detail.states?.find((state) => state.id === id);
 	if (authoritative) return authoritative;
 	if (!detail.action || detail.action === "delete") return "delete";
+	if (detail.action === "rule-apply") return null;
 	// A grouped row only exposes the representative's direction, while its
 	// members may mix inbound and outbound. Defer direction-dependent decisions
 	// to the committed event, which carries per-message state.

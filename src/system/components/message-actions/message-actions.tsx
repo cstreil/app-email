@@ -3,7 +3,7 @@
 import { forwardRef, useCallback, useMemo, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { confirmDestructive, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger, Tooltip } from "@mailflare/plugin-sdk/host/design-system";
 import { usePathname, useRouter } from "next/navigation";
-import { Archive, ArchiveRestore, Ban, BellOff, Clock, FileCode2, FolderMove, Inbox, Mail, MailOpen, MoreHorizontal, Note, ShieldAlert, ShieldCheck, Tag, Trash2 } from "@mailflare/plugin-sdk/host/components/icons";
+import { Archive, ArchiveRestore, Ban, BellOff, Clock, FileCode2, FolderMove, Inbox, Mail, MailOpen, MoreHorizontal, Note, Route, ShieldAlert, ShieldCheck, Tag, Trash2 } from "@mailflare/plugin-sdk/host/components/icons";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
 import { useSelectedMailbox } from "@mailflare/plugin-sdk/host/components/mailbox-provider";
 import { useMessageCounts } from "@mailflare/plugin-sdk/host/hooks/use-message-counts";
@@ -18,6 +18,8 @@ import { MessageSnoozeDialog } from "./message-snooze-dialog";
 import { MessageLabelsDialog } from "../labels/message-labels-dialog";
 import { MoveToFolderDialog } from "../messages/move-to-folder-dialog";
 import { focusMessageRow } from "../messages/organize-actions";
+import { useRuleDialogHost } from "../messages/rule-dialog-host";
+import { getEmailAddress } from "@mailflare/plugin-sdk/host/lib/email/address";
 import { requestUnsubscribe } from "@mailflare/plugin-sdk/host/components/messages/unsubscribe-button-utils";
 import { useHotkeys, useShortcuts } from "@mailflare/plugin-sdk/host/components/shortcuts";
 import { canLabelMailbox, canManageMailbox } from "@mailflare/plugin-sdk/host/lib/mailboxes/permissions";
@@ -111,6 +113,7 @@ export function MessageActions({
 	const [labelsOpen, setLabelsOpen] = useState(false);
 	const [moveOpen, setMoveOpen] = useState(false);
 	const [menuOpen, setMenuOpen] = useState(false);
+	const ruleDialogHost = useRuleDialogHost();
 
 	const runAction = useCallback(async (action: BulkMessageAction, options: { undo?: boolean } = {}) => {
 		setPendingAction(action);
@@ -401,6 +404,13 @@ export function MessageActions({
 					{canLabel && mailboxId && (
 						<DropdownMenuItem icon={<Tag size={18} />} onSelect={() => setLabelsOpen(true)}>
 							{t("navigation.labels")}
+						</DropdownMenuItem>
+					)}
+					{canManage && mailboxId && direction === "inbound" && (
+						<DropdownMenuItem icon={<Route size={18} />} onSelect={() => {
+							ruleDialogHost?.openCreateRule({ mailboxId, sender: getEmailAddress(senderAddress) || senderAddress });
+						}}>
+							{t("rules.create")}
 						</DropdownMenuItem>
 					)}
 					{canManage && direction === "inbound" && status === "received" && (

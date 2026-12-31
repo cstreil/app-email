@@ -2,14 +2,15 @@
 
 import { memo, useState } from "react";
 import type { ReactNode } from "react";
-import { Archive, ArchiveRestore, Clock, FolderMove, Inbox, Mail, MailOpen, MoreVertical, ShieldCheck, Tag, Trash2, Undo2 } from "@mailflare/plugin-sdk/host/components/icons";
+import { Archive, ArchiveRestore, Clock, FolderMove, Inbox, Mail, MailOpen, MoreVertical, Route, ShieldCheck, Tag, Trash2, Undo2 } from "@mailflare/plugin-sdk/host/components/icons";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
 import { Button } from "@mailflare/plugin-sdk/host/components/ui/button";
 import { confirmDestructive } from "@mailflare/plugin-sdk/host/components/ui/confirm-dialog";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@mailflare/plugin-sdk/host/components/ui/dialog";
 import { Input } from "@mailflare/plugin-sdk/host/components/ui/input";
 import { Tooltip } from "@mailflare/plugin-sdk/host/components/ui/tooltip";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@mailflare/plugin-sdk/host/design-system";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@mailflare/plugin-sdk/host/design-system";
+import { getEmailAddress } from "@mailflare/plugin-sdk/host/lib/email/address";
 import type { MessageListRowActionsProps } from "@mailflare/plugin-sdk/host/components/messages/types";
 import { MessageUnsubscribeButton } from "./unsubscribe-button";
 import type { SnoozePreset } from "./message-list-row-actions-utils";
@@ -17,6 +18,7 @@ import { getSnoozePresets, isMessageSnoozed, snoozeMessage, unsnoozeMessage } fr
 import { getUserTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { useOptionalSelectedMailbox } from "@mailflare/plugin-sdk/host/components/mailbox-provider";
 import { canManageMailbox } from "@mailflare/plugin-sdk/host/lib/mailboxes/permissions";
+import { useRuleDialogHost } from "./rule-dialog-host";
 
 type PrimaryAction = {
 	label: string;
@@ -48,6 +50,9 @@ function MessageListRowActionsComponent({ message, folder = "inbox", folderId, o
 	const canMoveCategory = !!promotionTarget && !!onPromotionMove;
 	const moveCategoryLabel = promotionTarget === "inbox" ? t("promotions.move.toInbox") : t("promotions.move.toPromotions");
 	const MoveCategoryIcon = promotionTarget === "inbox" ? Inbox : Tag;
+	const ruleMailboxId = message.mailboxId ?? selectedMailbox?.id ?? null;
+	const ruleDialogHost = useRuleDialogHost();
+	const canCreateRule = canManage && !!ruleMailboxId && !!message.fromAddr && message.direction === "inbound";
 
 	function openSnooze() {
 		const presets = getSnoozePresets();
@@ -222,6 +227,17 @@ function MessageListRowActionsComponent({ message, folder = "inbox", folderId, o
 								<DropdownMenuItem icon={<Tag size={16} />} onSelect={() => onOpenLabels(message.threadMessageIds ?? [message.id])}>
 									{t("navigation.labels")}
 								</DropdownMenuItem>
+							)}
+							{canCreateRule && (
+								<>
+									{(onMoveTo || onOpenLabels) && <DropdownMenuSeparator />}
+									<DropdownMenuItem icon={<Route size={16} />} onSelect={() => {
+										if (!ruleMailboxId || !message.fromAddr) return;
+										ruleDialogHost?.openCreateRule({ mailboxId: ruleMailboxId, sender: getEmailAddress(message.fromAddr) || message.fromAddr });
+									}}>
+										{t("rules.create")}
+									</DropdownMenuItem>
+								</>
 							)}
 						</DropdownMenuContent>
 					</DropdownMenu>

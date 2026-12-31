@@ -95,6 +95,7 @@ export function DropdownMenu({children}) { return React.createElement("div", nul
 export function DropdownMenuTrigger({children}) { return children; }
 export function DropdownMenuContent({children}) { return React.createElement("div", null, children); }
 export function DropdownMenuItem({children, onSelect}) { return React.createElement("button", { type: "button", onClick: onSelect }, children); }
+export function DropdownMenuSeparator() { return null; }
 export function Tooltip({children}) { return children; }
 `;
 
@@ -146,6 +147,7 @@ await build({
 				if (args.path === "@/lib/time/utils") return { path: "time", namespace: "test-stub" };
 				if (args.path === "./message-list-row-actions-utils") return { path: "row-actions-utils", namespace: "test-stub" };
 				if (args.path === "./unsubscribe-button") return { path: "unsubscribe", namespace: "test-stub" };
+				if (args.path === "@/components/settings/inbox-rule-dialog") return { path: "rule-dialog", namespace: "test-stub" };
 				return undefined;
 			});
 			b.onLoad({ filter: /.*/, namespace: "test-stub" }, (args) => {
@@ -156,6 +158,7 @@ await build({
 				if (args.path === "action-menu") return { contents: actionMenuStub, loader: "tsx", resolveDir: root };
 				if (args.path === "time") return { contents: `export function getUserTimeZone() { return "UTC"; }`, loader: "tsx", resolveDir: root };
 				if (args.path === "row-actions-utils") return { contents: rowActionsUtilsStub, loader: "tsx", resolveDir: root };
+				if (args.path === "rule-dialog") return { contents: `export function InboxRuleDialog(){ return null; }`, loader: "tsx", resolveDir: root };
 				if (args.path === "unsubscribe") return {
 					contents: `
 						import React from "react";

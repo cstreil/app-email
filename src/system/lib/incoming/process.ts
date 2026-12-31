@@ -10,10 +10,11 @@ import { matchReportAddress } from "@mailflare/plugin-sdk/host/lib/deliverabilit
 import { ingestReportMail, type BatchBudget } from "@mailflare/plugin-sdk/host/lib/deliverability/ingest";
 import { readTrustedDmarcResult } from "@mailflare/plugin-sdk/host/lib/spam/analyzers/authentication";
 import { boundParsedEmail } from "@mailflare/plugin-sdk/host/lib/email/inbound-limits";
-import { resolveInboundAddress, resolveInboxRuleDestination } from "@mailflare/plugin-sdk/host/lib/email/routing";
+import { resolveInboundAddress, resolveInboxRuleActions } from "@mailflare/plugin-sdk/host/lib/email/routing";
 import { dispatchWebhooks } from "@mailflare/plugin-sdk/host/lib/email/webhooks";
 import { upsertContactFromAddress } from "@mailflare/plugin-sdk/host/lib/contacts/service";
-import { getEmailAddress } from "@mailflare/plugin-sdk/host/lib/email/address";
+import { getEmailAddress, parseEmailAddressParts } from "@mailflare/plugin-sdk/host/lib/email/address";
+import { hasRealAttachment, messageSizeKb } from "@mailflare/plugin-sdk/host/lib/email/rule-definition";
 import { sendMailboxAutoReply } from "@mailflare/plugin-sdk/host/lib/email/auto-reply";
 import { recordDsnBounces } from "@mailflare/plugin-sdk/host/lib/deliverability/suppression";
 import { storeMessageAttachments } from "@mailflare/plugin-sdk/host/lib/email/attachments";
@@ -31,6 +32,7 @@ import { scheduleAutoDraft } from "@mailflare/plugin-sdk/host/lib/agent/jobs/uti
 import { isSilentPromotion } from "@mailflare/plugin-sdk/host/lib/promotions/mode-utils";
 import { loadPromotionModes, type PromotionMode } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
 import { buildNewMessageNotification } from "@mailflare/plugin-sdk/host/lib/email/inbound-notification";
+import { getMailHeader } from "@mailflare/plugin-sdk/host/lib/email/bulk-mail";
 import { readHeaderMap } from "@mailflare/plugin-sdk/host/lib/email/provider-trace";
 import { isForwardedMarkerValid, MAILFLARE_FORWARDED_HEADER } from "./account-forwarding";
 import { classifyInboundCategory } from "@mailflare/plugin-sdk/host/lib/promotions/classify";
@@ -59,7 +61,17 @@ export async function processInboundMessage(
 	// The sender is passed so that sender-based block rules resolve the same way here as they
 	// do in the Worker email handler.
 	const marker = Object.entries(payload.headers ?? {}).find(([name]) => name.toLowerCase() === MAILFLARE_FORWARDED_HEADER.toLowerCase())?.[1];
-	const decision = await resolveInboundAddress(db, payload.to, payload.from, { headers: payload.headers, alreadyForwarded: await isForwardedMarkerValid(env, marker, payload.headers ?? {}) });
+	const alreadyForwarded = await isForwardedMarkerValid(env, marker, payload.headers ?? {});
+	const decision = await resolveInboundAddress(db, payload.to, payload.from, {
+		headers: payload.headers,
+		alreadyForwarded,
+		// The edge already forwarded a kept copy; resolving the same forward rule here finds the
+		// rule whose other actions apply to the stored copy, also when this queue message is retried.
+		mailboxForwards: alreadyForwarded ? undefined : {
+			subject: getMailHeader(payload.headers, "subject") || null,
+			from: getMailHeader(payload.headers, "from") || null,
+		},
+	});
 
 	// Nothing references the raw object on these paths, so keep it from piling up in storage.
 	const dropRaw = () => env.BUCKET.delete(payload.rawR2Key).catch((error) => console.error(`Raw cleanup failed for ${payload.rawR2Key}`, error));
@@ -123,13 +135,22 @@ export async function processInboundMessage(
 	// webhooks still see the envelope recipient the message was delivered to.
 	const toAddr = parsed.toAddr ?? payload.to;
 	const fromAddr = parsed.fromAddr ?? payload.from;
-	const destination = await resolveInboxRuleDestination(db, {
+	const destination = await resolveInboxRuleActions(db, {
 		mailboxId: decision.mailbox.mailboxId,
 		toAddress: payload.to,
 		fromAddress: fromAddr,
+		fromName: parseEmailAddressParts(fromAddr).name,
+		envelopeFrom: payload.from,
+		headerTo: parsed.toAddr,
+		headerCc: parsed.ccAddr,
 		subject: parsed.subject,
 		content: [parsed.text, parsed.html, snippet].filter(Boolean).join(" "),
-		headers: payload.headers,
+		headers: payload.headers ?? readHeaderMap(buffer),
+		hasAttachment: hasRealAttachment(parsed.attachments),
+		sizeKb: messageSizeKb(buffer.byteLength),
+		// A forward rule that kept a copy applies its other actions to that stored copy, also on retry.
+		forwardCopyRuleId: decision.action === "forward" && decision.keepCopy ? (decision.ruleId ?? null) : null,
+		forwardKeepCopy: decision.action === "forward" && decision.keepCopy === true,
 	});
 	let spamAnalysis: Awaited<ReturnType<typeof analyzeSpam>> | null = null;
 	let spamAnalysisError: string | null = null;
@@ -160,14 +181,17 @@ export async function processInboundMessage(
 			fingerprint: spamAnalysis?.fingerprint ?? "",
 		};
 	}
-	const status = destination.status === "received" && spamAnalysis?.verdict === "spam"
+	// The spam verdict still wins over a rule that archived or filed the message; a Trash rule keeps Trash.
+	const status = (destination.status === "received" || destination.status === "archived") && spamAnalysis?.verdict === "spam"
 		? "spam"
 		: destination.status;
 	// A rule can file the message into a real folder and/or add a label. A mailbox rule that only
-	// adds a label leaves the message in the inbox.
+	// adds a label leaves the message in the inbox. Spam and Trash win over places, labels and flags.
 	const blockedBySpamOrTrash = status === "spam" || status === "trash";
 	const folderId = blockedBySpamOrTrash ? null : destination.folderId ?? null;
 	const ruleLabelIds = blockedBySpamOrTrash ? [] : destination.labelIds;
+	const markRead = blockedBySpamOrTrash ? false : destination.markRead;
+	const starred = blockedBySpamOrTrash ? false : destination.star;
 	// A contact the database cannot hold (e.g. an over-long address) must not lose the mail.
 	const contact = await upsertContactFromAddress(env, {
 		userId: decision.mailbox.userId,
@@ -222,8 +246,10 @@ export async function processInboundMessage(
 			htmlBody: parsed.html,
 			rawR2Key: payload.rawR2Key,
 			status,
-			// The From header is forgeable, so mail "from yourself" is not treated as already read.
-			read: false,
+			// The From header is forgeable, so mail "from yourself" is not treated as already read;
+			// only a rule that says to mark it as read does.
+			read: markRead,
+			starred,
 			threadId,
 			inReplyTo: parsed.inReplyTo,
 			references: parsed.references.length ? parsed.references.join(" ") : null,
@@ -282,7 +308,7 @@ export async function processInboundMessage(
 		console.error(`Bounce recording failed for ${messageId}`, error);
 	}
 
-	if (status === "received") {
+	if (status !== "spam" && status !== "trash") {
 		try {
 			await sendMailboxAutoReply(env, {
 				mailboxId: decision.mailbox.mailboxId,
@@ -300,6 +326,8 @@ export async function processInboundMessage(
 
 	if (status === "spam" || status === "trash") {
 		console.info(`No notification for ${messageId}: filed as ${status}`);
+	} else if (markRead) {
+		console.info(`No notification for ${messageId}: marked as read by a rule`);
 	} else {
 		const notificationUserIds = await getMailboxNotificationUserIds(
 			env,
