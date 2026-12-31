@@ -85,7 +85,7 @@ test("Email/get still hides other mailboxes and other users' drafts", async (t) 
 test("Mailbox/get counts once per state and recounts when a message changes", async (t) => {
 	const { sqlite, request, reads } = await fixture(t);
 	const first = await reads(() => app.mailboxGet(request(), {}));
-	assert.equal(first.statements.length, 1, "the first poll scans messages");
+	assert.equal(first.statements.length, 2, "the first poll scans messages for places and exact root threads");
 	assert.equal(inbox(first.result.list).unreadEmails, 30);
 
 	const second = await reads(() => app.mailboxGet(request(), {}));
@@ -95,7 +95,7 @@ test("Mailbox/get counts once per state and recounts when a message changes", as
 
 	sqlite.exec(`UPDATE messages SET "read" = 1 WHERE id = 'msg_000'`);
 	const third = await reads(() => app.mailboxGet(request(), {}));
-	assert.equal(third.statements.length, 1, "a change moves the state and the counts are read again");
+	assert.equal(third.statements.length, 2, "a change moves the state and the counts are read again");
 	assert.equal(inbox(third.result.list).unreadEmails, 29);
 	assert.notEqual(third.result.state, first.result.state);
 });
@@ -210,7 +210,7 @@ test("a change makes every isolate ask again, and the older rows are removed", a
 	sqlite.exec(`UPDATE messages SET "read" = 1 WHERE id = 'msg_000'`);
 	newIsolate();
 	const after = await reads(() => app.mailboxGet(request(), {}));
-	assert.equal(after.statements.length, 1, "the stored answer belongs to the old state");
+	assert.equal(after.statements.length, 2, "the stored answer belongs to the old state");
 	assert.equal(inbox(after.result.list).unreadEmails, 29);
 	assert.equal(storedRows(), 1, "rows of the older sequence are gone");
 });
@@ -235,7 +235,7 @@ test("a stored answer past its expiry is asked again and replaced", async (t) =>
 	sqlite.exec("UPDATE jmap_query_cache SET created_at = created_at - 7200");
 	newIsolate();
 	const stale = await reads(() => app.mailboxGet(request(), {}));
-	assert.equal(stale.statements.length, 1);
+	assert.equal(stale.statements.length, 2);
 	assert.equal(storedRows(), 1, "the expired row was replaced, not duplicated");
 	newIsolate();
 	assert.equal((await reads(() => app.mailboxGet(request(), {}))).statements.length, 0);
@@ -255,11 +255,11 @@ test("a database before the migration, or a damaged row, still answers", async (
 	old.sqlite.exec("DROP TABLE jmap_query_cache");
 	const first = await old.reads(() => app.mailboxGet(old.request(), {}));
 	assert.equal(inbox(first.result.list).totalEmails, 30);
-	assert.equal(first.statements.length, 1);
+	assert.equal(first.statements.length, 2);
 	// Memory still serves this isolate; a new one scans again, and nothing throws.
 	assert.equal((await old.reads(() => app.mailboxGet(old.request(), {}))).statements.length, 0);
 	old.newIsolate();
-	assert.equal((await old.reads(() => app.mailboxGet(old.request(), {}))).statements.length, 1);
+	assert.equal((await old.reads(() => app.mailboxGet(old.request(), {}))).statements.length, 2);
 	await app.pruneJmapQueryCache(old.env);
 });
 

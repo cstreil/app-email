@@ -28,6 +28,7 @@ const labelColumns = {
 export function labelObject(label: JmapLabel) {
 	return {
 		id: label.id,
+		mailboxId: label.mailboxId,
 		name: label.name,
 		color: label.color,
 		keyword: label.keyword.toLowerCase(),
@@ -123,13 +124,25 @@ export async function findAccessibleLabel(ctx: JmapContext, id: string): Promise
  * The label with this keyword in the mailbox, created from the keyword when
  * none has it. Keywords are stored lowercase, as JMAP requires.
  */
-export async function ensureLabelForKeyword(ctx: JmapContext, mailbox: Pick<AccessibleMailbox, "id" | "userId">, keyword: string): Promise<{ label: JmapLabel } | { error: JmapSetError }> {
+export async function ensureLabelForKeyword(
+	ctx: JmapContext,
+	mailbox: Pick<AccessibleMailbox, "id" | "userId" | "permission">,
+	keyword: string,
+): Promise<{ label: JmapLabel } | { error: JmapSetError }> {
 	const existing = await labelsByKeyword(ctx, mailbox.id);
 	const found = existing.get(keyword);
 	if (found) return { label: found };
+	if (mailbox.permission !== "full_access") {
+		return { error: { type: "forbidden", description: "Creating a label needs full access to the mailbox" } };
+	}
 	const takenNames = new Set([...existing.values()].map((label) => label.name.trim().toLowerCase()));
-	let name = keyword;
-	for (let suffix = 2; takenNames.has(name.toLowerCase()); suffix += 1) name = `${keyword} (${suffix})`;
+	const maxName = 80;
+	const baseName = (keyword.length > maxName ? keyword.slice(0, maxName).trimEnd() : keyword) || "label";
+	let name = baseName;
+	for (let suffix = 2; takenNames.has(name.toLowerCase()); suffix += 1) {
+		const tail = ` (${suffix})`;
+		name = `${baseName.slice(0, maxName - tail.length).trimEnd()}${tail}`;
+	}
 	try {
 		const created = await createLabel(ctx.db, { mailboxId: mailbox.id, userId: mailbox.userId, name, keyword });
 		return { label: { ...created, keyword: created.keyword.toLowerCase() } };
@@ -140,6 +153,7 @@ export async function ensureLabelForKeyword(ctx: JmapContext, mailbox: Pick<Acce
 				const raced = again.get(keyword);
 				if (raced) return { label: raced };
 			}
+			if (error.code === "too_many") return { error: { type: "overQuota", description: error.message } };
 			return { error: { type: "invalidProperties", properties: ["keywords"], description: `Cannot create a label for keyword ${keyword}: ${error.message}` } };
 		}
 		throw error;

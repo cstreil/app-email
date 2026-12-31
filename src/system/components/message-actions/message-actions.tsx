@@ -1,7 +1,7 @@
 "use client";
 
-import { createElement, forwardRef, useCallback, useMemo, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
-import { confirmDestructive, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger, Tooltip } from "@mailflare/plugin-sdk/host/design-system";
+import { forwardRef, useCallback, useMemo, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { confirmDestructive, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger, Tooltip } from "@mailflare/plugin-sdk/host/design-system";
 import { usePathname, useRouter } from "next/navigation";
 import { Archive, ArchiveRestore, Ban, BellOff, Clock, FileCode2, FolderMove, Inbox, Mail, MailOpen, MoreHorizontal, Note, ShieldAlert, ShieldCheck, Tag, Trash2 } from "@mailflare/plugin-sdk/host/components/icons";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
@@ -16,9 +16,11 @@ import { useAutoAdvance } from "../messages/message-detail-navigation";
 import { useConversationNotes } from "../messages/conversation-notes-slot";
 import { MessageSnoozeDialog } from "./message-snooze-dialog";
 import { MessageLabelsDialog } from "../labels/message-labels-dialog";
-import { MessageLabelsMenu } from "../labels/message-labels-menu";
+import { MoveToFolderDialog } from "../messages/move-to-folder-dialog";
+import { focusMessageRow } from "../messages/organize-actions";
 import { requestUnsubscribe } from "@mailflare/plugin-sdk/host/components/messages/unsubscribe-button-utils";
 import { useHotkeys, useShortcuts } from "@mailflare/plugin-sdk/host/components/shortcuts";
+import { canLabelMailbox, canManageMailbox } from "@mailflare/plugin-sdk/host/lib/mailboxes/permissions";
 import type { BulkMessageAction } from "@mailflare/plugin-sdk/host/app/api/messages/bulk/types";
 import type { MessageActionsProps } from "@mailflare/plugin-sdk/host/components/message-actions/types";
 import { useReplyActions } from "./use-reply-actions";
@@ -96,6 +98,9 @@ export function MessageActions({
 	const notes = useConversationNotes();
 	const pathname = usePathname();
 	const { selectedMailbox, mailboxes } = useSelectedMailbox();
+	const permission = mailboxes.find((mailbox) => mailbox.id === mailboxId)?.permission ?? selectedMailbox?.permission;
+	const canManage = canManageMailbox(permission);
+	const canLabel = canLabelMailbox(permission);
 	const { counts } = useMessageCounts(selectedMailbox?.id);
 	const [pendingAction, setPendingAction] = useState<
 		BulkMessageAction | "unsubscribe" | "block" | "category" | null
@@ -104,6 +109,7 @@ export function MessageActions({
 	const [sourceOpen, setSourceOpen] = useState(false);
 	const [snoozeOpen, setSnoozeOpen] = useState(false);
 	const [labelsOpen, setLabelsOpen] = useState(false);
+	const [moveOpen, setMoveOpen] = useState(false);
 	const [menuOpen, setMenuOpen] = useState(false);
 
 	const runAction = useCallback(async (action: BulkMessageAction, options: { undo?: boolean } = {}) => {
@@ -146,44 +152,50 @@ export function MessageActions({
 
 	const shortcuts = useMemo(
 		() => [
-			{
-				key: "e",
-				label: t("shortcut.archiveMessage"),
-				category: "Actions" as const,
-				action: () => {
-					if (status !== "archived") void runAction("archive");
+			...(canManage ? [
+				{
+					key: "e",
+					label: t("shortcut.archiveMessage"),
+					category: "Actions" as const,
+					action: () => {
+						if (status !== "archived") void runAction("archive");
+					},
 				},
-			},
-			{
-				key: "y",
-				label: t("shortcut.archiveMessage"),
-				category: "Actions" as const,
-				action: () => {
-					if (status !== "archived") void runAction("archive");
+				{
+					key: "y",
+					label: t("shortcut.archiveMessage"),
+					category: "Actions" as const,
+					action: () => {
+						if (status !== "archived") void runAction("archive");
+					},
 				},
-			},
-			{
-				key: "#",
-				label: t("shortcut.moveToTrash"),
-				category: "Actions" as const,
-				action: () => {
-					if (status !== "trash") void runAction("trash");
+				{
+					key: "#",
+					label: t("shortcut.moveToTrash"),
+					category: "Actions" as const,
+					action: () => {
+						if (status !== "trash") void runAction("trash");
+					},
 				},
-			},
-			{
-				key: "r",
-				label: t("shortcut.replyToMessage"),
-				category: "Composing" as const,
-				action: () => void handleReply("reply"),
-			},
-			{
-				key: "!",
-				label: t("shortcut.reportSpam"),
-				category: "Actions" as const,
-				action: () => {
-					if (status !== "spam" && direction === "inbound") void runAction("spam");
+			] : []),
+			...(canLabel ? [
+				{
+					key: "r",
+					label: t("shortcut.replyToMessage"),
+					category: "Composing" as const,
+					action: () => void handleReply("reply"),
 				},
-			},
+			] : []),
+			...(canManage ? [
+				{
+					key: "!",
+					label: t("shortcut.reportSpam"),
+					category: "Actions" as const,
+					action: () => {
+						if (status !== "spam" && direction === "inbound") void runAction("spam");
+					},
+				},
+			] : []),
 			{
 				key: "u",
 				label: t("shortcut.backToList"),
@@ -191,7 +203,7 @@ export function MessageActions({
 				action: () => router.back(),
 			},
 		],
-		[status, direction, runAction, handleReply, router, t]
+		[status, direction, runAction, handleReply, router, t, canLabel, canManage]
 	);
 
 	useHotkeys(shortcuts, { enabled: shortcutsEnabled });
@@ -336,7 +348,7 @@ export function MessageActions({
 					{errorText}
 				</span>
 			)}
-			{archiveAction && (
+			{canManage && archiveAction && (
 				<BarButton
 					label={archiveAction.label}
 					tooltip={shortcutsEnabled && archiveAction.action === "archive" ? t("actions.archiveHint") : undefined}
@@ -346,14 +358,16 @@ export function MessageActions({
 					<archiveAction.Icon size={20} />
 				</BarButton>
 			)}
-			<BarButton
-				label={trashLabel}
-				tooltip={shortcutsEnabled && !canDeleteForever ? t("actions.moveToTrashHint") : undefined}
-				disabled={disabled}
-				onClick={onTrashClick}
-			>
-				<Trash2 size={20} />
-			</BarButton>
+			{canManage && (
+				<BarButton
+					label={trashLabel}
+					tooltip={shortcutsEnabled && !canDeleteForever ? t("actions.moveToTrashHint") : undefined}
+					disabled={disabled}
+					onClick={onTrashClick}
+				>
+					<Trash2 size={20} />
+				</BarButton>
+			)}
 			<BarButton
 				label={read ? t("common.markUnread") : t("common.markRead")}
 				disabled={disabled}
@@ -368,7 +382,7 @@ export function MessageActions({
 					</BarButton>
 				</DropdownMenuTrigger>
 				<DropdownMenuContent align="start" variant="raised" className="w-56 text-fg">
-					{direction === "inbound" && (status === "spam"
+					{canManage && direction === "inbound" && (status === "spam"
 						? (
 							<DropdownMenuItem icon={<ShieldCheck size={18} />} onSelect={() => void runAction("inbox")}>
 								{t("common.notSpam")}
@@ -379,27 +393,17 @@ export function MessageActions({
 								{t("common.reportSpam")}
 							</DropdownMenuItem>
 						))}
-					{moveActions.length > 0 && (
-						<DropdownMenuSub>
-							<DropdownMenuSubTrigger icon={<FolderMove size={18} />}>{t("common.moveTo")}</DropdownMenuSubTrigger>
-							<DropdownMenuSubContent variant="raised" className="w-56 text-fg">
-								{moveActions.map((item) => (
-									<DropdownMenuItem key={item.action} icon={createElement(item.icon, { size: 16 })} onSelect={() => void runAction(item.action)}>
-										{t(item.labelKey)}
-									</DropdownMenuItem>
-								))}
-							</DropdownMenuSubContent>
-						</DropdownMenuSub>
+					{canManage && (
+						<DropdownMenuItem icon={<FolderMove size={18} />} onSelect={() => setMoveOpen(true)}>
+							{t("common.moveTo")}…
+						</DropdownMenuItem>
 					)}
-					{mailboxId && (
-						<DropdownMenuSub>
-							<DropdownMenuSubTrigger icon={<Tag size={18} />}>{t("navigation.folders")}</DropdownMenuSubTrigger>
-							<DropdownMenuSubContent variant="raised" className="w-56 text-fg">
-								<MessageLabelsMenu messageId={messageId} mailboxId={mailboxId} onManage={() => setLabelsOpen(true)} />
-							</DropdownMenuSubContent>
-						</DropdownMenuSub>
+					{canLabel && mailboxId && (
+						<DropdownMenuItem icon={<Tag size={18} />} onSelect={() => setLabelsOpen(true)}>
+							{t("navigation.labels")}
+						</DropdownMenuItem>
 					)}
-					{direction === "inbound" && status === "received" && (
+					{canManage && direction === "inbound" && status === "received" && (
 						<DropdownMenuItem icon={<Clock size={18} />} onSelect={() => setSnoozeOpen(true)}>
 							{t("common.snooze")}
 						</DropdownMenuItem>
@@ -412,7 +416,7 @@ export function MessageActions({
 							{noteCount > 0 ? t("note.count", { count: noteCount }) : t("note.add")}
 						</DropdownMenuItem>
 					)}
-					{canMoveToCategory && (
+					{canManage && canMoveToCategory && (
 						<DropdownMenuItem
 							icon={categoryTarget === "inbox" ? <Inbox size={18} /> : <Tag size={18} />}
 							onSelect={() => void onMoveCategory()}
@@ -420,7 +424,7 @@ export function MessageActions({
 							{categoryTarget === "inbox" ? t("promotions.move.toInbox") : t("promotions.move.toPromotions")}
 						</DropdownMenuItem>
 					)}
-					{direction === "inbound" && (
+					{canManage && direction === "inbound" && (
 						<>
 							<DropdownMenuSeparator />
 							<DropdownMenuItem
@@ -456,9 +460,10 @@ export function MessageActions({
 				</DropdownMenuContent>
 			</DropdownMenu>
 
-			<MessageSourceDialog messageId={messageId} open={sourceOpen} onOpenChange={setSourceOpen} />
-			<MessageSnoozeDialog messageId={messageId} open={snoozeOpen} onOpenChange={setSnoozeOpen} />
-			{mailboxId && <MessageLabelsDialog messageId={messageId} mailboxId={mailboxId} open={labelsOpen} onOpenChange={setLabelsOpen} />}
+			<MessageSourceDialog messageId={messageId} open={sourceOpen} onOpenChange={(next) => { setSourceOpen(next); if (!next) focusMessageRow(messageId); }} />
+			<MessageSnoozeDialog messageId={messageId} open={snoozeOpen} onOpenChange={(next) => { setSnoozeOpen(next); if (!next) focusMessageRow(messageId); }} />
+			<MoveToFolderDialog open={moveOpen} onOpenChange={(next) => { setMoveOpen(next); if (!next) focusMessageRow(messageId); }} messageIds={[messageId]} mailboxId={mailboxId ?? undefined} />
+			{mailboxId && <MessageLabelsDialog open={labelsOpen} onOpenChange={(next) => { setLabelsOpen(next); if (!next) focusMessageRow(messageId); }} messageIds={[messageId]} mailboxId={mailboxId ?? undefined} />}
 		</>
 	);
 }

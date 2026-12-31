@@ -3,6 +3,8 @@ import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { getCurrentUser } from "@mailflare/plugin-sdk/host/lib/auth/cookies";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { createLabel, LabelError, listLabels } from "@mailflare/plugin-sdk/host/lib/labels/service";
+import type { Label } from "@mailflare/plugin-sdk/host/lib/labels/types";
+import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 import { getMailboxAccessLevel } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 import { readJsonObject } from "@mailflare/plugin-sdk/host/lib/http/request";
 import { appGate } from "@mailflare/plugin-sdk/host/lib/apps/gate";
@@ -43,7 +45,13 @@ async function getHandler(request: Request) {
 	const access = await getMailboxAccessLevel(db, user, mailboxId);
 	if (!access?.canRead) return NextResponse.json({ error: "Mailbox not found", code: "not_found" }, { status: 404 });
 
-	const rows = await listLabels(db, mailboxId);
+	let rows: Label[] = [];
+	try {
+		rows = await listLabels(db, mailboxId);
+	} catch (error) {
+		// No labels table before the migration; the list is empty until it runs.
+		if (!isMissingTableError(error)) throw error;
+	}
 	return NextResponse.json({ labels: rows.map(labelView) });
 }
 

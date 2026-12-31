@@ -57,10 +57,18 @@ export async function handleJmapRequest(request: Request, env: CloudflareEnv): P
 
 	if (path === "/jmap/api" && request.method === "POST") {
 		const length = Number(request.headers.get("content-length") ?? 0);
-		if (length > LIMITS.maxSizeRequest) return problemResponse("limit", 400, "Request too large", { limit: "maxSizeRequest" });
+		if (Number.isFinite(length) && length > LIMITS.maxSizeRequest) return problemResponse("limit", 400, "Request too large", { limit: "maxSizeRequest" });
+		// A chunked request has no Content-Length: count the bytes actually received before parsing.
+		let raw: ArrayBuffer;
+		try {
+			raw = await request.arrayBuffer();
+		} catch {
+			return problemResponse("notJSON", 400, "Body is not valid JSON");
+		}
+		if (raw.byteLength > LIMITS.maxSizeRequest) return problemResponse("limit", 400, "Request too large", { limit: "maxSizeRequest" });
 		let body: unknown;
 		try {
-			body = await request.json();
+			body = JSON.parse(new TextDecoder().decode(raw));
 		} catch {
 			return problemResponse("notJSON", 400, "Body is not valid JSON");
 		}
@@ -119,6 +127,8 @@ export async function handleJmapRequest(request: Request, env: CloudflareEnv): P
 
 const EVENT_POLL_MS = 2_000;
 const EVENT_FULL_REFRESH_MS = 30_000;
+/** A stream closes cleanly after this many D1 queries, well under the paid Workers limit of 1,000. */
+const EVENT_QUERY_BUDGET = 500;
 const EVENT_TYPES = ["Mailbox", "Email", "Thread", "Label"] as const;
 type EventType = (typeof EVENT_TYPES)[number];
 
@@ -180,6 +190,19 @@ function eventSource(ctx: JmapContext, url: URL): Response {
 	let lastState = "";
 	let elapsedSinceEvent = 0;
 	let sinceFull = 0;
+	let queries = 0;
+	const counted = new Proxy(ctx.db, {
+		get(target, property) {
+			const value = Reflect.get(target, property, target);
+			if (typeof value !== "function") return value;
+			const countedMethods = property === "select" || property === "insert" || property === "update" || property === "delete" || property === "run" || property === "all" || property === "get" || property === "values" || property === "execute" || property === "batch";
+			if (!countedMethods) return value.bind(target);
+			return (...args: unknown[]) => {
+				queries += 1;
+				return value.apply(target, args);
+			};
+		},
+	});
 
 	const stream = new ReadableStream<Uint8Array>({
 		async start(controller) {
@@ -206,6 +229,14 @@ function eventSource(ctx: JmapContext, url: URL): Response {
 					return false;
 				}
 			};
+			const flushHeaders = () => {
+				if (stopped) return;
+				try {
+					controller.enqueue(new Uint8Array(0));
+				} catch {
+					finish();
+				}
+			};
 			const emitState = (state: string) => {
 				const types = eventChangedMap(requested, state);
 				if (Object.keys(types).length === 0) return false;
@@ -227,7 +258,7 @@ function eventSource(ctx: JmapContext, url: URL): Response {
 				elapsedSinceEvent += EVENT_POLL_MS;
 				sinceFull += EVENT_POLL_MS;
 				try {
-					const tickContext = { ...ctx, memo: undefined };
+					const tickContext = { ...ctx, db: counted, memo: undefined };
 					const probe = requested.size > 0 && mailboxIds.length > 0 ? await probeChangeLog(tickContext, mailboxIds) : lastProbe;
 					if (probe !== lastProbe || sinceFull >= EVENT_FULL_REFRESH_MS) {
 						lastProbe = probe;
@@ -244,6 +275,10 @@ function eventSource(ctx: JmapContext, url: URL): Response {
 					if (!stopped && ping > 0 && elapsedSinceEvent >= ping * 1000) {
 						if (enqueue(`event: ping\ndata: {"interval": ${ping}}\n\n`)) elapsedSinceEvent = 0;
 					}
+					if (queries >= EVENT_QUERY_BUDGET) {
+						finish();
+						return;
+					}
 					schedule();
 				} catch (error) {
 					console.error("JMAP event source failed", error);
@@ -252,15 +287,21 @@ function eventSource(ctx: JmapContext, url: URL): Response {
 			};
 
 			try {
-				const tickContext = { ...ctx, memo: undefined };
+				const tickContext = { ...ctx, db: counted, memo: undefined };
 				mailboxIds = [...(await listAccessibleMailboxIdSet(tickContext))];
 				lastProbe = await probeChangeLog(tickContext, mailboxIds);
 				lastState = await getEmailState(tickContext);
 				if (stopped) return;
 				emitState(lastState);
 				if (stopped) return;
+				// With only unknown `types` no event is ever sent; flush the response headers now even with ping=0.
+				if (requested.size === 0) flushHeaders();
 				elapsedSinceEvent = 0;
 				sinceFull = 0;
+				if (queries >= EVENT_QUERY_BUDGET) {
+					finish();
+					return;
+				}
 				schedule();
 			} catch (error) {
 				console.error("JMAP event source failed", error);

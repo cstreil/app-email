@@ -15,18 +15,33 @@ function hasLabelsCapability(ctx: JmapContext): boolean {
 	return !!ctx.using?.includes(CAPABILITY_LABELS);
 }
 
+const LABEL_PROPERTIES = new Set(["id", "mailboxId", "name", "color", "keyword", "sortOrder"]);
+
+function pickLabel(label: ReturnType<typeof labelObject>, properties: unknown): Record<string, unknown> {
+	if (properties === undefined || properties === null) return label;
+	if (!Array.isArray(properties) || properties.some((property) => typeof property !== "string")) {
+		throw invalidArguments("properties must be an array of property names or null");
+	}
+	const unknown = properties.filter((property) => !LABEL_PROPERTIES.has(property));
+	if (unknown.length) throw invalidArguments(`Unknown Label properties: ${unknown.join(", ")}`);
+	const picked: Record<string, unknown> = { id: label.id };
+	for (const property of properties) picked[property] = label[property as keyof typeof label];
+	return picked;
+}
+
 export const labelGet: JmapMethodHandler = async (ctx, args) => {
 	if (!hasLabelsCapability(ctx)) return UNKNOWN_METHOD;
 	const ids = args.ids as string[] | null | undefined;
 	if (ids !== undefined && ids !== null && (!Array.isArray(ids) || ids.some((id) => typeof id !== "string"))) throw invalidArguments("ids must be an array of ids or null");
 	if (ids && ids.length > LIMITS.maxObjectsInGet) return { type: "requestTooLarge" };
+	const properties = args.properties;
 	const all = await listAccessibleLabels(ctx);
 	const wanted = ids ? all.filter((label) => ids.includes(label.id)) : all;
 	const found = new Set(wanted.map((label) => label.id));
 	return {
 		accountId: ctx.accountId,
 		state: await getLabelState(ctx),
-		list: wanted.map(labelObject),
+		list: wanted.map((label) => pickLabel(labelObject(label), properties)),
 		notFound: ids ? ids.filter((id) => !found.has(id)) : [],
 	};
 };
@@ -39,6 +54,7 @@ export const labelChanges: JmapMethodHandler = async (ctx, args) => {
 function labelError(error: unknown): JmapSetError {
 	if (error instanceof LabelError) {
 		if (error.code === "not_found") return { type: "notFound" };
+		if (error.code === "too_many") return { type: "overQuota", description: error.message };
 		if (error.code === "keyword_taken") return { type: "invalidProperties", properties: ["keyword"], description: error.message };
 		if (error.code === "name_taken") return { type: "invalidProperties", properties: ["name"], description: error.message };
 		const field = /color/i.test(error.message) ? "color" : /keyword/i.test(error.message) ? "keyword" : "name";
@@ -72,6 +88,11 @@ export const labelSet: JmapMethodHandler = async (ctx, args) => {
 	for (const [creationId, value] of Object.entries((args.create ?? {}) as Record<string, Record<string, unknown>>)) {
 		if (!isArgumentObject(value)) {
 			notCreated[creationId] = { type: "invalidProperties" };
+			continue;
+		}
+		const unknown = Object.keys(value).filter((key) => !["mailboxId", "name", "color", "keyword", "sortOrder"].includes(key));
+		if (unknown.length) {
+			notCreated[creationId] = { type: "invalidProperties", properties: unknown };
 			continue;
 		}
 		const requestedMailbox = typeof value.mailboxId === "string" ? mailboxesById.get(value.mailboxId) : undefined;

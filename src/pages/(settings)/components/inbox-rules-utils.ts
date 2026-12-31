@@ -3,7 +3,7 @@ import { authFetch } from "@mailflare/plugin-sdk/host/lib/auth/client";
 import { requestError } from "@mailflare/plugin-sdk/host/lib/http/client-error";
 import { getMailboxFolders } from "@mailflare/plugin-sdk/host/lib/folders/client";
 import { ruleErrorMessage } from "@mailflare/plugin-sdk/host/lib/email/mail-type-rule";
-import type { InboxRule, InboxRuleInput, InboxRulesResponse, RuleFoldersResponse } from "./inbox-rules-types";
+import type { InboxRule, InboxRuleInput, InboxRulesResponse, RuleFoldersResponse, RuleLabelsResponse } from "./inbox-rules-types";
 
 export async function fetchInboxRules(mailboxId: string): Promise<InboxRulesResponse> {
 	const params = new URLSearchParams({ mailboxId });
@@ -13,6 +13,13 @@ export async function fetchInboxRules(mailboxId: string): Promise<InboxRulesResp
 
 export async function fetchRuleFolders(mailboxId: string): Promise<RuleFoldersResponse> {
 	return getMailboxFolders<RuleFoldersResponse>(mailboxId);
+}
+
+export async function fetchRuleLabels(mailboxId: string): Promise<RuleLabelsResponse> {
+	const params = new URLSearchParams({ mailboxId });
+	const response = await authFetch(`/api/labels?${params.toString()}`, { cache: "no-store" });
+	if (!response.ok) return { labels: [] };
+	return (await response.json()) as RuleLabelsResponse;
 }
 
 export async function createInboxRule(input: InboxRuleInput) {
@@ -61,4 +68,8 @@ export function getRuleOperatorLabel(operator: string, t: Translator = defaultTr
 export function getInboxRuleDestination(rule: Pick<InboxRule, "action" | "folderId">): string {
 	if (rule.action === "spam" || rule.action === "trash" || rule.action === "forward") return rule.action;
 	return rule.folderId ? `folder:${rule.folderId}` : "";
+}
+
+export function getInboxRuleLabelIds(rule: Pick<InboxRule, "labelIds">): string[] {
+	return Array.isArray(rule.labelIds) ? rule.labelIds : [];
 }

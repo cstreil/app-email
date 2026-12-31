@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { BulkMessageAction } from "@mailflare/plugin-sdk/host/app/api/messages/bulk/types";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
 import { useReaderHeaderEnd } from "./reading-layout-menu";
@@ -11,8 +11,10 @@ import type { BulkMessageActionBarProps } from "@mailflare/plugin-sdk/host/compo
 import { confirmDestructive } from "@mailflare/plugin-sdk/host/components/ui/confirm-dialog";
 import { PartialDeleteError, getPermanentDeleteConfirmText } from "@mailflare/plugin-sdk/host/lib/messages/permanent-delete-utils";
 import { runBulkMessageAction } from "@mailflare/plugin-sdk/host/components/messages/utils";
-import { setConversationLabel } from "../../lib/labels/client";
-import { getRowActionMessageIds } from "./message-row-ids-utils";
+ import { getRowActionMessageIds, getRowMessageIds } from "./message-row-ids-utils";
+ import { MoveToFolderDialog } from "./move-to-folder-dialog";
+ import { MessageLabelsDialog } from "../labels/message-labels-dialog";
+ import { focusMessageRow } from "./organize-actions";
 
 /**
  * Bulk actions for a selection whose messages are listed in the split-view
@@ -27,7 +29,17 @@ export function BulkMessageActionBar({
 	const headerEnd = useReaderHeaderEnd();
 	const [pending, setPending] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const [organize, setOrganize] = useState<{ kind: "move" | "labels"; messageIds: string[] } | null>(null);
+	const organizeReturnIdRef = useRef<string | null>(null);
 	const hasUnreadSelection = selectedMessages.some((message) => !message.read);
+	const selectedIds = selectedMessages.flatMap((message) => getRowMessageIds(message));
+
+	function closeOrganize() {
+		setOrganize(null);
+		const id = organizeReturnIdRef.current;
+		organizeReturnIdRef.current = null;
+		focusMessageRow(id ?? undefined);
+	}
 
 	async function runAction(action: BulkMessageAction, folderId?: string) {
 		if (selectedMessages.length === 0) return;
@@ -38,11 +50,7 @@ export function BulkMessageActionBar({
 		setPending(true);
 		setError(null);
 		try {
-			if (action === "folder" && folderId) {
-				await Promise.all(ids.map((id) => setConversationLabel(id, folderId, true)));
-			} else {
-				await runBulkMessageAction(ids, action, true, folderId);
-			}
+			await runBulkMessageAction(ids, action, true, folderId);
 			onClearSelection();
 		} catch (actionError) {
 			setError(actionError instanceof PartialDeleteError ? t("actions.error.deleteSkipped") : t("actions.error.update"));
@@ -68,12 +76,26 @@ export function BulkMessageActionBar({
 						onClearSelection={onClearSelection}
 						pending={pending}
 						folder={folder}
+						selectedIds={selectedIds}
+						onOpenMove={(ids) => { organizeReturnIdRef.current = ids[0] ?? null; setOrganize({ kind: "move", messageIds: ids }); }}
+						onOpenLabels={(ids) => { organizeReturnIdRef.current = ids[0] ?? null; setOrganize({ kind: "labels", messageIds: ids }); }}
 					/>
 				</div>
 				<ToolbarButton label={t("common.clearSelection")} icon={<X size={14} />} onClick={onClearSelection} disabled={pending} />
 				{headerEnd}
 			</div>
 			{error && <p role="alert" className="px-6 pb-2 text-sm font-medium text-red-700">{error}</p>}
+			<MoveToFolderDialog
+				open={organize?.kind === "move"}
+				onOpenChange={(open) => { if (!open) closeOrganize(); }}
+				messageIds={organize?.messageIds ?? []}
+				onDone={() => { onClearSelection(); closeOrganize(); }}
+			/>
+			<MessageLabelsDialog
+				open={organize?.kind === "labels"}
+				onOpenChange={(open) => { if (!open) closeOrganize(); }}
+				messageIds={organize?.messageIds ?? []}
+			/>
 		</div>
 	);
 }

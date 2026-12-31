@@ -219,6 +219,17 @@ test("Email/import goes into any writable mailbox with keywords and receivedAt, 
 		methodCalls: [["Email/import", { emails: { i: { blobId: readerBlob.blobId, mailboxIds: { [INBOX]: true }, keywords: {} } } }, "c"]],
 	});
 	assert.equal(readerImport.methodResponses[0][1].notCreated.i.type, "invalidProperties", "a read-only mailbox is not writable");
+
+	const delegate = await setup(t, { permission: "send_on_behalf" });
+	delegate.env.BUCKET = fixture.env.BUCKET;
+	const delegateBlob = await app.storeUpload(delegate.ctx(), raw("imp-delegate"), "message/rfc822", "d.eml");
+	for (const mailbox of [INBOX, SENT, F1]) {
+		const refused = await app.processRequest(delegate.ctx(), {
+			using: ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+			methodCalls: [["Email/import", { emails: { i: { blobId: delegateBlob.blobId, mailboxIds: { [mailbox]: true }, keywords: {} } } }, "c"]],
+		});
+		assert.equal(refused.methodResponses[0][1].notCreated.i.type, "forbidden", `${mailbox}: a delegate cannot import into a system folder or folder`);
+	}
 });
 
 test("shared mailbox permission levels and mailbox-scoped keys limit JMAP writes", async (t) => {
@@ -226,7 +237,7 @@ test("shared mailbox permission levels and mailbox-scoped keys limit JMAP writes
 	assert.equal((await reader.one("Email/set", { update: { "m-in": { "keywords/$seen": true } } })).notUpdated["m-in"].type, "forbidden");
 	assert.equal((await reader.move("m-in", { [F1]: true })).notUpdated["m-in"].type, "forbidden");
 
-	const delegate = await setup(t, { permission: "send_on_behalf", extra: "UPDATE messages SET user_id = 'delegate' WHERE id = 'm-draft';" });
+	const delegate = await setup(t, { permission: "send_on_behalf", extra: "UPDATE messages SET user_id = 'delegate' WHERE id = 'm-draft'; INSERT INTO labels (id, user_id, mailbox_id, name, color, keyword, sort_order, created_at) VALUES ('orders', 'admin', 'mb-team', 'Orders', '#2563eb', 'orders', 0, 1);" });
 	assert.deepEqual((await delegate.one("Email/set", { update: { "m-in": { "keywords/$seen": true, "keywords/orders": true } } })).updated, { "m-in": null });
 	assert.equal(delegate.row("m-in").read, 1);
 	assert.equal((await delegate.move("m-in", { [F1]: true })).notUpdated["m-in"].type, "forbidden");

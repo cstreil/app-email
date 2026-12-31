@@ -91,17 +91,23 @@ export async function processRequest(ctx: JmapContext, request: JmapRequest): Pr
 				continue;
 			}
 			if (name.endsWith("/set")) validateSetArguments(args);
+			if (name.endsWith("/get") && Array.isArray(args.ids) && args.ids.length > LIMITS.maxObjectsInGet) {
+				throw new JmapError("requestTooLarge");
+			}
 			const result = await handler(readOnly ? ctx : { ...ctx, memo: null }, args);
 			calls.push(describeCall(name, args, Date.now() - callStartedAt));
 			if ("type" in result && typeof result.type === "string" && !("accountId" in result) && !("list" in result)) {
 				responses.push(["error", result, callId]);
 				continue;
 			}
-			const { __destroyedEmails, ...clean } = result as Record<string, unknown> & { __destroyedEmails?: string[] };
+			if (name.endsWith("/get") && Array.isArray(result.list) && result.list.length > LIMITS.maxObjectsInGet) {
+				throw new JmapError("requestTooLarge");
+			}
+			const { __implicitEmailSet, ...clean } = result as Record<string, unknown> & { __implicitEmailSet?: unknown };
 			responses.push([name, clean, callId]);
-			// A successful submission removed the draft: report it the way RFC 8621 §7.5 describes.
-			if (name === "EmailSubmission/set" && __destroyedEmails?.length) {
-				responses.push(["Email/set", { accountId: ctx.accountId, oldState: clean.oldState, newState: clean.newState, updated: {}, destroyed: __destroyedEmails, created: {} }, callId]);
+			// RFC 8621 §7.5: the implicit Email/set response follows the submission response with the same call id.
+			if (name === "EmailSubmission/set" && isArgumentObject(__implicitEmailSet)) {
+				responses.push(["Email/set", __implicitEmailSet, callId]);
 			}
 		} catch (error) {
 			if (error instanceof JmapError) {

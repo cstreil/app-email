@@ -89,6 +89,15 @@ export async function unsnoozeMessage(messageId) {
 }
 `;
 
+const designSystemStub = `
+import React from "react";
+export function DropdownMenu({children}) { return React.createElement("div", null, children); }
+export function DropdownMenuTrigger({children}) { return children; }
+export function DropdownMenuContent({children}) { return React.createElement("div", null, children); }
+export function DropdownMenuItem({children, onSelect}) { return React.createElement("button", { type: "button", onClick: onSelect }, children); }
+export function Tooltip({children}) { return children; }
+`;
+
 const actionMenuStub = `
 import React from "react";
 export function MessageActionMenu({ label, trigger, children }) {
@@ -132,6 +141,7 @@ await build({
 				if (args.path.startsWith("@/components/ui/")) return { path: "ui", namespace: "test-stub" };
 				if (args.path === "@/components/language-provider") return { path: "language", namespace: "test-stub" };
 				if (args.path === "@/components/icons") return { path: "icons", namespace: "test-stub" };
+				if (args.path === "@/design-system" || args.path === "@mailflare/plugin-sdk/host/design-system") return { path: "design-system", namespace: "test-stub" };
 				if (/(^|\/)message-actions\/action-menu$/.test(args.path)) return { path: "action-menu", namespace: "test-stub" };
 				if (args.path === "@/lib/time/utils") return { path: "time", namespace: "test-stub" };
 				if (args.path === "./message-list-row-actions-utils") return { path: "row-actions-utils", namespace: "test-stub" };
@@ -142,6 +152,7 @@ await build({
 				if (args.path === "ui") return { contents: uiStub, loader: "tsx", resolveDir: root };
 				if (args.path === "language") return { contents: languageStub, loader: "tsx", resolveDir: root };
 				if (args.path === "icons") return { contents: iconStub, loader: "tsx", resolveDir: root };
+				if (args.path === "design-system") return { contents: designSystemStub, loader: "tsx", resolveDir: root };
 				if (args.path === "action-menu") return { contents: actionMenuStub, loader: "tsx", resolveDir: root };
 				if (args.path === "time") return { contents: `export function getUserTimeZone() { return "UTC"; }`, loader: "tsx", resolveDir: root };
 				if (args.path === "row-actions-utils") return { contents: rowActionsUtilsStub, loader: "tsx", resolveDir: root };

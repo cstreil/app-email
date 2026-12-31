@@ -13,6 +13,7 @@ import { getMailboxAccessLevel, hasMailboxPermission, listAccessibleMailboxes } 
 import { scopeUnifiedMailboxes } from "@mailflare/plugin-sdk/host/lib/plugins/host";
 import { tracksAccountIdentity } from "@mailflare/plugin-sdk/host/lib/profile/identity-utils";
 import { buildSearchConditionsForScope } from "@mailflare/plugin-sdk/host/lib/search/conditions";
+import { parseSearchQuery } from "@mailflare/plugin-sdk/host/lib/search/query-utils";
 import { getRequestTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { scheduledMessageCondition } from "@mailflare/plugin-sdk/host/lib/email/scheduled";
 import { selectInBatches } from "@mailflare/plugin-sdk/host/lib/db-params";
@@ -55,6 +56,9 @@ async function getHandler(request: Request) {
 	// Conversation view: one row per thread, represented by its newest message
 	// that matches the filter. Drafts are never grouped.
 	const groupByThread = url.searchParams.get("group") === "thread" && status !== "draft";
+	const timeZone = getRequestTimeZone(request, user.timeZone);
+	// `in:` names the place itself, so a search from a system or user folder looks outside it.
+	const queryIn = !!(query && parseSearchQuery(query, timeZone).in);
 
 	if (category && (category !== "promotions" || status !== "received" || folderId)) {
 		return NextResponse.json({ error: "category=promotions needs status=received and no folderId" }, { status: 400 });
@@ -86,17 +90,17 @@ async function getHandler(request: Request) {
 	}
 	// Another user's unsent drafts are never listed, even in a shared mailbox.
 	conditions.push(draftsVisibleTo(user.id));
-	if (direction === "inbound" || direction === "outbound") {
+	if (!queryIn && (direction === "inbound" || direction === "outbound")) {
 		conditions.push(eq(messages.direction, direction));
 	}
-	if (folderId) {
+	if (folderId && !queryIn) {
 		conditions.push(inFolder(folderId));
 	}
-	if (labelId) {
+	if (labelId && !queryIn) {
 		conditions.push(hasLabelId(labelId));
 		conditions.push(inLabelView);
 	}
-	if (status) {
+	if (status && !queryIn) {
 		conditions.push(eq(messages.status, status));
 		// A system folder never includes mail filed in a user folder.
 		if (!folderId && !labelId && (status === "sent" || status === "archived" || status === "spam" || status === "trash")) {
@@ -107,14 +111,14 @@ async function getHandler(request: Request) {
 	if (status !== "template") {
 		conditions.push(ne(messages.status, "template"));
 	}
-	if (status === "received" && !folderId && !labelId) {
+	if (!queryIn && status === "received" && !folderId && !labelId) {
 		conditions.push(inSystemFolder("inbox"));
 		conditions.push(or(isNull(messages.snoozedUntil), lte(messages.snoozedUntil, new Date()))!);
 		// Promotions is its own view, only for mailboxes that turned it on; the Inbox hides what `separate` mailboxes moved there.
 		const hidden = await categoryScopeCondition(db, mailboxId ? [mailboxId] : accessibleMailboxIds, category ? "promotions" : "inbox");
 		if (hidden) conditions.push(hidden);
 	}
-	if (starred === "true") {
+	if (!queryIn && starred === "true") {
 		conditions.push(eq(messages.starred, true));
 		// Starred spans folders, but not what was thrown out.
 		conditions.push(notInArray(messages.status, ["trash", "spam"]));
@@ -128,17 +132,17 @@ async function getHandler(request: Request) {
 	if (listFilter === "starred") {
 		conditions.push(eq(messages.starred, true));
 	}
-	if (snoozed === "true") {
+	if (!queryIn && snoozed === "true") {
 		conditions.push(inSystemFolder("inbox"));
 		conditions.push(gt(messages.snoozedUntil, new Date()));
 	}
-	if (scheduled === "true") {
+	if (!queryIn && scheduled === "true") {
 		conditions.push(scheduledMessageCondition(db));
 	}
 	if (read === "read") {
 		conditions.push(eq(messages.read, true));
 		// A conversation with anything unread is listed as unread only, never in both.
-		if (groupByThread && status === "received" && !folderId && !labelId) {
+		if (!queryIn && groupByThread && status === "received" && !folderId && !labelId) {
 			const other = aliasedTable(messages, "unread_member");
 			conditions.push(notExists(db.select({ id: other.id }).from(other).where(and(
 				eq(other.threadId, messages.threadId),
@@ -157,7 +161,7 @@ async function getHandler(request: Request) {
 		// Operators (from:, has:attachment, before:, in:, label:) and free text go through the
 		// full-text index; `title` is the legacy subject filter and is folded in.
 		conditions.push(...await buildSearchConditionsForScope(db, title ? `${query ?? ""} subject:"${title}"` : query ?? "", {
-			timeZone: getRequestTimeZone(request, user.timeZone),
+			timeZone,
 			mailboxIds: scopeMailboxIds,
 		}));
 	}

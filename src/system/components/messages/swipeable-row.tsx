@@ -16,7 +16,7 @@ type SwipeableRowProps = {
 	// Revealed when dragging left to right.
 	startAction: SwipeAction;
 	// Revealed when dragging right to left.
-	endAction: SwipeAction;
+	endAction?: SwipeAction;
 	disabled?: boolean;
 	role?: string;
 };
@@ -66,11 +66,11 @@ export function SwipeableRow({ children, startAction, endAction, disabled, role 
 		setOffset(0);
 		if (event.type !== "pointercancel") {
 			if (dx >= COMMIT_DISTANCE) startAction.onTrigger();
-			else if (dx <= -COMMIT_DISTANCE) endAction.onTrigger();
+			else if (dx <= -COMMIT_DISTANCE) endAction?.onTrigger();
 		}
 	}
 
-	const action = offset > 0 ? startAction : offset < 0 ? endAction : null;
+	const action = offset > 0 ? startAction : offset < 0 ? endAction ?? null : null;
 	const Icon = action?.icon;
 	const armed = Math.abs(offset) >= COMMIT_DISTANCE;
 

@@ -245,6 +245,30 @@ test("idle polling runs one cheap change-log probe per tick, not message scans",
 	await stream.close();
 });
 
+test("a stream closes cleanly after its query budget and waits to be reconnected", async (t) => {
+	const fixture = await setup(t);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	// crypto.subtle.digest runs on libuv's thread pool and can outlast a few event-loop turns under load.
+	// Resolving it in a microtask keeps every mock timer tick complete before the next one runs.
+	const digest = crypto.subtle.digest;
+	Object.defineProperty(crypto.subtle, "digest", {
+		configurable: true,
+		value: async () => new ArrayBuffer(32),
+	});
+	t.after(() => { Object.defineProperty(crypto.subtle, "digest", { configurable: true, value: digest }); });
+	const stream = await fixture.open("types=Email&ping=0");
+	parseEvent(await stream.next());
+	const closed = stream.next();
+	let closedSeen = false;
+	closed.then(() => { closedSeen = true; });
+	for (let tick = 0; tick < 1200 && !closedSeen; tick += 1) {
+		t.mock.timers.tick(2000);
+		await fixture.flush();
+	}
+	assert.equal(closedSeen, true, "the stream closed after its query budget");
+	assert.equal(await closed, null, "the stream closed cleanly after the query budget");
+});
+
 test("a failing emit ends the stream cleanly instead of hanging", async (t) => {
 	const fixture = await setup(t);
 	t.mock.timers.enable({ apis: ["setTimeout"] });

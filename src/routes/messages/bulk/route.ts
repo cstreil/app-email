@@ -154,14 +154,20 @@ async function postHandler(request: Request) {
 			await applySpamFeedback(env, user, message.id, "ham", accessByMailbox.get(message.mailboxId));
 		}
 		if (normalMessageIds.length) {
-			// Restoring sent mail goes back to Sent, never to Inbox.
-			const directionById = new Map(selectedMessages.map((message) => [message.id, message.direction]));
-			for (const direction of ["inbound", "outbound"] as const) {
-				const ids = normalMessageIds.filter((messageId) => directionById.get(messageId) === direction);
+			const normalById = new Map(selectedMessages.map((message) => [message.id, message]));
+			const normal = normalMessageIds.map((messageId) => normalById.get(messageId)!).filter(Boolean);
+			const draftIds = normal.filter((message) => message.privateDraft).map((message) => message.id);
+			// Scheduled mail stays queued: moving it to the inbox must never mark it sent.
+			const moveIds = normal.filter((message) => !message.privateDraft && message.status !== "queued");
+			const updateIds = async (ids: string[], status: string) => {
 				for (let index = 0; index < ids.length; index += MESSAGE_ID_CHUNK) {
-					await db.update(messages).set({ ...values, status: direction === "outbound" ? "sent" : "received" }).where(inArray(messages.id, ids.slice(index, index + MESSAGE_ID_CHUNK)));
+					await db.update(messages).set({ ...values, status }).where(inArray(messages.id, ids.slice(index, index + MESSAGE_ID_CHUNK)));
 				}
-			}
+			};
+			await updateIds(draftIds, "draft");
+			// Restoring sent mail goes back to Sent, never to Inbox.
+			await updateIds(moveIds.filter((message) => message.direction === "inbound").map((message) => message.id), "received");
+			await updateIds(moveIds.filter((message) => message.direction === "outbound").map((message) => message.id), "sent");
 		}
 		return NextResponse.json({ ok: true });
 	}

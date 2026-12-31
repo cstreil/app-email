@@ -32,6 +32,7 @@ import {
 	partitionThread,
 } from "./conversation-thread-utils";
 import { Skeleton } from "@mailflare/plugin-sdk/host/design-system";
+import { RowLabels } from "./row-labels";
 import { useDeferredConversationBody } from "./use-deferred-conversation-body";
 import { isPreviewMode } from "./preview-mode";
 
@@ -209,6 +210,7 @@ export function ConversationMessageCard({
 							{sender}
 						</span>
 						<span className="min-w-0 flex-1 truncate text-[13px] text-fg-muted">{preview}</span>
+						<RowLabels labels={message.labels} className="max-w-[28%] shrink-0" />
 						{!locallyRead && <span className="size-1.5 shrink-0 rounded-full bg-accent" aria-hidden="true" />}
 						<SenderCheckBadge message={message} />
 						{deliveryFailed && (
@@ -245,6 +247,7 @@ export function ConversationMessageCard({
 								{recipients && <span className="truncate">{t("thread.to", { recipients })}</span>}
 								<MessageDetailsPopover message={message} open={detailsOpen} onOpenChange={setDetailsOpen} />
 							</div>
+							<RowLabels labels={message.labels} className="mt-1" />
 						</div>
 						<ThreadMessageActions
 							message={message}

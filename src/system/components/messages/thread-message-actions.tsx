@@ -6,6 +6,8 @@ import { useCompose } from "@mailflare/plugin-sdk/host/components/compose/compos
 import { MessageSourceDialog } from "./message-source-dialog";
 import { getOwnAddressForMessage } from "../../lib/email/reader/utils";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
+import { useSelectedMailbox } from "@mailflare/plugin-sdk/host/components/mailbox-provider";
+import { canLabelMailbox, canManageMailbox } from "@mailflare/plugin-sdk/host/lib/mailboxes/permissions";
 import { confirmDestructive, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger, Tooltip } from "@mailflare/plugin-sdk/host/design-system";
 import {
 	blockMessageContact,
@@ -36,6 +38,10 @@ export function ThreadMessageActions({
 	starOnly = false,
 }: ThreadMessageActionsProps) {
 	const { t } = useLanguage();
+	const { selectedMailbox, mailboxes } = useSelectedMailbox();
+	const permission = mailboxes.find((mailbox) => mailbox.id === mailboxId)?.permission ?? selectedMailbox?.permission;
+	const canManage = canManageMailbox(permission);
+	const canLabel = canLabelMailbox(permission);
 	const { openPreparedDraft } = useCompose();
 	const notes = useConversationNotes();
 	const noteCount = notes?.countFor(message.id) ?? 0;
@@ -165,31 +171,35 @@ export function ThreadMessageActions({
 					</button>
 				</Tooltip>
 			)}
-			<Tooltip label={starred ? t("message.removeStar") : t("message.star")}>
-				<button
-					type="button"
-					aria-label={starred ? t("message.removeStar") : t("message.star")}
-					aria-pressed={starred}
-					disabled={pending}
-					onClick={() => void onToggleStar()}
-					className={cn(ACTION_BUTTON, starred && "text-star hover:text-star")}
-				>
-					<Star size={18} weight={starred ? "fill" : undefined} />
-				</button>
-			</Tooltip>
+			{canLabel && (
+				<Tooltip label={starred ? t("message.removeStar") : t("message.star")}>
+					<button
+						type="button"
+						aria-label={starred ? t("message.removeStar") : t("message.star")}
+						aria-pressed={starred}
+						disabled={pending}
+						onClick={() => void onToggleStar()}
+						className={cn(ACTION_BUTTON, starred && "text-star hover:text-star")}
+					>
+						<Star size={18} weight={starred ? "fill" : undefined} />
+					</button>
+				</Tooltip>
+			)}
 			{!starOnly && (
 				<>
-					<Tooltip label={t("message.reply")}>
-						<button
-							type="button"
-							aria-label={t("message.reply")}
-							disabled={pending}
-							onClick={() => void onReply("reply")}
-							className={ACTION_BUTTON}
-						>
-							<Reply size={18} />
-						</button>
-					</Tooltip>
+					{canLabel && (
+						<Tooltip label={t("message.reply")}>
+							<button
+								type="button"
+								aria-label={t("message.reply")}
+								disabled={pending}
+								onClick={() => void onReply("reply")}
+								className={ACTION_BUTTON}
+							>
+								<Reply size={18} />
+							</button>
+						</Tooltip>
+					)}
 					<DropdownMenu>
 						<DropdownMenuTrigger asChild>
 							<button
@@ -203,14 +213,16 @@ export function ThreadMessageActions({
 							</button>
 						</DropdownMenuTrigger>
 						<DropdownMenuContent variant="raised" align="end" className="w-56 text-fg">
-							{canReplyAll && (
+							{canLabel && canReplyAll && (
 								<DropdownMenuItem icon={<ReplyAll size={16} />} onSelect={() => onReply("replyAll")}>
 									{t("message.replyAll")}
 								</DropdownMenuItem>
 							)}
-							<DropdownMenuItem icon={<Forward size={16} />} onSelect={onForward}>
-								{t("message.forward")}
-							</DropdownMenuItem>
+							{canLabel && (
+								<DropdownMenuItem icon={<Forward size={16} />} onSelect={onForward}>
+									{t("message.forward")}
+								</DropdownMenuItem>
+							)}
 							<DropdownMenuItem icon={<FileCode2 size={16} />} onSelect={() => setSourceOpen(true)}>
 								{t("message.showOriginal")}
 							</DropdownMenuItem>
@@ -226,7 +238,7 @@ export function ThreadMessageActions({
 							>
 								{message.read ? t("common.markUnread") : t("common.markRead")}
 							</DropdownMenuItem>
-							{moveActions.length > 0 && (
+							{canManage && moveActions.length > 0 && (
 								<DropdownMenuSub>
 									<DropdownMenuSubTrigger icon={<FolderMove size={16} />}>{t("common.moveTo")}</DropdownMenuSubTrigger>
 									<DropdownMenuSubContent variant="raised" className="w-56 text-fg">
@@ -242,7 +254,7 @@ export function ThreadMessageActions({
 									</DropdownMenuSubContent>
 								</DropdownMenuSub>
 							)}
-							{message.direction === "inbound" && mailboxId && (
+							{canManage && message.direction === "inbound" && mailboxId && (
 								<>
 									<DropdownMenuSeparator />
 									<DropdownMenuItem icon={<Ban size={16} />} onSelect={() => void onBlock()}>

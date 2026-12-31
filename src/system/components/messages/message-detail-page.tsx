@@ -3,14 +3,18 @@ import { confirmDestructive } from "@mailflare/plugin-sdk/host/components/ui/con
 
 import { authFetch } from "@mailflare/plugin-sdk/host/lib/auth/client";
 import { usePathname } from "next/navigation";
+import { useMailSearch } from "@mailflare/plugin-sdk/host/components/mail-search/mail-search-context";
+import { useMailboxFolders } from "./use-mailbox-folders";
+import { messagePlaceText } from "./organize-actions";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownToLine, Cloud, ExternalLink } from "@mailflare/plugin-sdk/host/components/icons";
+import { ArrowDownToLine, Cloud, ExternalLink, Folder } from "@mailflare/plugin-sdk/host/components/icons";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
 import { formatUserDate } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { Tooltip } from "@mailflare/plugin-sdk/host/design-system";
 import { markMessageRead } from "../mark-read";
 import { isPreviewMode } from "./preview-mode";
 import { useSelectedMailbox } from "@mailflare/plugin-sdk/host/components/mailbox-provider";
+import { canLabelMailbox } from "@mailflare/plugin-sdk/host/lib/mailboxes/permissions";
 import { ContactDetailsTrigger } from "../contacts/contact-details";
 import { SenderAvatar } from "./sender-avatar";
 import { MessageActions } from "../message-actions/message-actions";
@@ -75,6 +79,9 @@ export default function MessageDetailPage() {
 function MessageDetailContent({ messageId }: { messageId: string }) {
   const { t } = useLanguage();
   const { selectedMailbox, mailboxes: mailboxOptions } = useSelectedMailbox();
+  const pathname = usePathname();
+  const { query: searchQuery } = useMailSearch();
+  const mailboxFolders = useMailboxFolders(selectedMailbox?.id);
   const [data, setData] = useState<MessageDetailResponse | null>(
     () => getCachedMessageDetailForDisplay(messageId) ?? null,
   );
@@ -233,8 +240,9 @@ function MessageDetailContent({ messageId }: { messageId: string }) {
   const body = data?.body;
   const attachments = data?.attachments ?? EMPTY_ATTACHMENTS;
   const scheduledAt = data?.scheduledAt;
-  const messageMailbox =
-    mailboxes.find((mailbox) => mailbox.id === message?.mailboxId) ?? selectedMailbox;
+  const messageMailbox = mailboxes.find((mailbox) => mailbox.id === message?.mailboxId) ?? selectedMailbox;
+  const mailboxPermission = mailboxOptions.find((mailbox) => mailbox.id === message?.mailboxId)?.permission ?? selectedMailbox?.permission;
+  const canReply = canLabelMailbox(mailboxPermission);
   const currentAccountName =
     messageMailbox?.displayName ?? messageMailbox?.localPart;
   const headerParties = message
@@ -353,6 +361,8 @@ function MessageDetailContent({ messageId }: { messageId: string }) {
     ? messageDate(true)
     : `${messageDate(false)} - ${formatUserDate(message.createdAt, { hour: "2-digit", minute: "2-digit" })}`;
   const hasThreadSiblings = thread.messages.some((threadMessage) => threadMessage.id !== message.id);
+  const showsFolderPlace = pathname.startsWith("/labels/") || pathname === "/starred" || pathname.startsWith("/starred/") || !!searchQuery.trim();
+  const folderPlace = showsFolderPlace ? messagePlaceText(message, mailboxFolders, t) : null;
 
   return (<ConversationNotesControlsProvider key={message.threadId ?? message.id}>
 
@@ -389,7 +399,15 @@ function MessageDetailContent({ messageId }: { messageId: string }) {
         <div className="px-5 pb-24 pt-3 md:px-8 md:pb-14 md:pt-9">
           <div className="mx-auto w-full max-w-[640px]">
             <div className="mb-6 max-md:mb-4">
-              <ConversationLabels messageId={message.id} className="mb-2.5" />
+              <div className="mb-2.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                <ConversationLabels messageId={message.id} labels={message.labels} />
+                {folderPlace && (
+                  <span title={folderPlace} className="inline-flex min-w-0 max-w-full items-center gap-1.5 text-[13px] leading-[18px] text-fg-muted">
+                    <Folder size={13} className="shrink-0" aria-hidden="true" />
+                    <span className="truncate">{folderPlace}</span>
+                  </span>
+                )}
+              </div>
               <h1 className="m-0 text-balance text-[24px] font-semibold leading-[30px] tracking-[-0.02em] text-fg" title={message.subject ?? t("list.noSubject")}>
                 {message.subject ?? t("list.noSubject")}
               </h1>
@@ -606,21 +624,23 @@ function MessageDetailContent({ messageId }: { messageId: string }) {
               </section>
             )}
 
-            <div className="mx-auto w-full max-w-[640px]">
-              <MessageReplyBar
-                key={message.id}
-                mailboxId={message.mailboxId}
-                senderAddress={message.fromAddr}
-                direction={message.direction}
-                subject={message.subject}
-                bodyText={body?.textBody}
-                bodyHtml={body?.htmlBody}
-                ownAddress={ownAddress}
-                ownAddresses={ownAddresses}
-                message={message}
-                messageMeta={message}
-              />
-            </div>
+            {canReply && (
+              <div className="mx-auto w-full max-w-[640px]">
+                <MessageReplyBar
+                  key={message.id}
+                  mailboxId={message.mailboxId}
+                  senderAddress={message.fromAddr}
+                  direction={message.direction}
+                  subject={message.subject}
+                  bodyText={body?.textBody}
+                  bodyHtml={body?.htmlBody}
+                  ownAddress={ownAddress}
+                  ownAddresses={ownAddresses}
+                  message={message}
+                  messageMeta={message}
+                />
+              </div>
+            )}
           </article>
 
           <ConversationThread

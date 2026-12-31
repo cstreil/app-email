@@ -3,6 +3,8 @@ import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { getCurrentUser } from "@mailflare/plugin-sdk/host/lib/auth/cookies";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { createFolder, FolderError, listFolders } from "@mailflare/plugin-sdk/host/lib/folders/service";
+import type { Folder } from "@mailflare/plugin-sdk/host/lib/folders/types";
+import { isMissingColumnError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 import { getMailboxAccessLevel } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 import { readJsonObject } from "@mailflare/plugin-sdk/host/lib/http/request";
 import { appGate } from "@mailflare/plugin-sdk/host/lib/apps/gate";
@@ -29,7 +31,13 @@ async function getHandler(request: Request) {
 	const access = await getMailboxAccessLevel(db, user, mailboxId);
 	if (!access?.canRead) return NextResponse.json({ error: "Mailbox not found", code: "not_found" }, { status: 404 });
 
-	const rows = await listFolders(db, mailboxId);
+	let rows: Folder[] = [];
+	try {
+		rows = await listFolders(db, mailboxId);
+	} catch (error) {
+		// The old folders table has no parent_id/sort_order before the migration; an empty list is a soft failure.
+		if (!isMissingColumnError(error)) throw error;
+	}
 	return NextResponse.json({
 		folders: rows.map((folder) => ({
 			id: folder.id,

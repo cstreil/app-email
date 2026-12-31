@@ -632,3 +632,84 @@ ALTER TABLE "message_labels" ADD CONSTRAINT "message_labels_mailbox_id_mailboxes
 CREATE INDEX "message_labels_message_idx" ON "message_labels" USING btree ("message_id");
 --> statement-breakpoint
 CREATE INDEX "message_labels_mailbox_idx" ON "message_labels" USING btree ("mailbox_id");
+--> statement-breakpoint
+-- Mailbox counts change with every message insert, delete, place move, flag or visibility change.
+-- Each row names one affected JMAP mailbox (`mailbox`, `mailbox~role` or `mailbox~f~folder`).
+CREATE OR REPLACE FUNCTION mailflare_mailbox_counts_message() RETURNS trigger AS $$
+DECLARE
+	old_place text;
+	new_place text;
+BEGIN
+	IF TG_OP IN ('UPDATE', 'DELETE') THEN
+		old_place := CASE
+			WHEN OLD.folder_id IS NOT NULL THEN OLD.mailbox_id || '~f~' || OLD.folder_id
+			WHEN OLD.status IN ('sent', 'queued', 'failed') THEN OLD.mailbox_id || '~sent'
+			WHEN OLD.status IN ('draft', 'template') THEN OLD.mailbox_id || '~drafts'
+			WHEN OLD.status = 'received' THEN OLD.mailbox_id || '~inbox'
+			WHEN OLD.status = 'archived' THEN OLD.mailbox_id || '~archive'
+			WHEN OLD.status = 'spam' THEN OLD.mailbox_id || '~junk'
+			WHEN OLD.status = 'trash' THEN OLD.mailbox_id || '~trash'
+			ELSE NULL END;
+	END IF;
+	IF TG_OP IN ('UPDATE', 'INSERT') THEN
+		new_place := CASE
+			WHEN NEW.folder_id IS NOT NULL THEN NEW.mailbox_id || '~f~' || NEW.folder_id
+			WHEN NEW.status IN ('sent', 'queued', 'failed') THEN NEW.mailbox_id || '~sent'
+			WHEN NEW.status IN ('draft', 'template') THEN NEW.mailbox_id || '~drafts'
+			WHEN NEW.status = 'received' THEN NEW.mailbox_id || '~inbox'
+			WHEN NEW.status = 'archived' THEN NEW.mailbox_id || '~archive'
+			WHEN NEW.status = 'spam' THEN NEW.mailbox_id || '~junk'
+			WHEN NEW.status = 'trash' THEN NEW.mailbox_id || '~trash'
+			ELSE NULL END;
+	END IF;
+	IF TG_OP = 'DELETE' THEN
+		IF OLD.mailbox_id IS NOT NULL THEN
+			INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, change)
+			VALUES (OLD.mailbox_id, 'mailboxCount', OLD.mailbox_id, OLD.id, 'updated');
+			IF old_place IS NOT NULL THEN
+				INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, change)
+				VALUES (OLD.mailbox_id, 'mailboxCount', old_place, OLD.id, 'updated');
+			END IF;
+		END IF;
+		RETURN NULL;
+	END IF;
+	IF TG_OP = 'INSERT' THEN
+		IF NEW.mailbox_id IS NOT NULL THEN
+			INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, change)
+			VALUES (NEW.mailbox_id, 'mailboxCount', NEW.mailbox_id, NEW.id, 'updated');
+			IF new_place IS NOT NULL THEN
+				INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, change)
+				VALUES (NEW.mailbox_id, 'mailboxCount', new_place, NEW.id, 'updated');
+			END IF;
+		END IF;
+		RETURN NULL;
+	END IF;
+	IF OLD.mailbox_id IS NOT NULL AND OLD.mailbox_id IS DISTINCT FROM NEW.mailbox_id THEN
+		INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, change)
+		VALUES (OLD.mailbox_id, 'mailboxCount', OLD.mailbox_id, OLD.id, 'updated');
+	END IF;
+	IF NEW.mailbox_id IS NOT NULL THEN
+		INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, change)
+		VALUES (NEW.mailbox_id, 'mailboxCount', NEW.mailbox_id, NEW.id, 'updated');
+	END IF;
+	IF OLD.mailbox_id IS NOT NULL AND old_place IS NOT NULL THEN
+		INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, change)
+		VALUES (OLD.mailbox_id, 'mailboxCount', old_place, OLD.id, 'updated');
+	END IF;
+	IF NEW.mailbox_id IS NOT NULL AND new_place IS NOT NULL
+		AND (OLD.mailbox_id IS DISTINCT FROM NEW.mailbox_id OR old_place IS DISTINCT FROM new_place) THEN
+		INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, change)
+		VALUES (NEW.mailbox_id, 'mailboxCount', new_place, NEW.id, 'updated');
+	END IF;
+	RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+--> statement-breakpoint
+CREATE TRIGGER jmap_mailbox_counts_messages_ai AFTER INSERT ON messages
+FOR EACH ROW EXECUTE FUNCTION mailflare_mailbox_counts_message();
+--> statement-breakpoint
+CREATE TRIGGER jmap_mailbox_counts_messages_ad AFTER DELETE ON messages
+FOR EACH ROW EXECUTE FUNCTION mailflare_mailbox_counts_message();
+--> statement-breakpoint
+CREATE TRIGGER jmap_mailbox_counts_messages_au AFTER UPDATE OF mailbox_id, folder_id, status, read, direction, thread_id, private_draft ON messages
+FOR EACH ROW EXECUTE FUNCTION mailflare_mailbox_counts_message();

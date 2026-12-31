@@ -1,6 +1,15 @@
 export type RuleFolder = {
 	id: string;
 	name: string;
+	parentId?: string | null;
+	color?: string;
+	sortOrder?: number;
+};
+
+export type RuleLabel = {
+	id: string;
+	name: string;
+	color: string;
 };
 
 export type InboxRule = {
@@ -11,6 +20,9 @@ export type InboxRule = {
 	matchValue: string;
 	action: "store" | "forward" | "reject" | "spam" | "trash";
 	folderId: string | null;
+	/** Labels a store rule adds; may be set together with folderId. */
+	labelIds?: string[];
+	enabled?: boolean;
 	forwardTo: string | null;
 	keepCopy: boolean;
 	priority: number;
@@ -22,6 +34,8 @@ export type InboxRuleInput = {
 	matchOperator: "contains" | "exact";
 	matchValue: string;
 	destination: string;
+	/** Labels to add; may be set together with a folder destination. */
+	labelIds?: string[];
 	forwardTo?: string;
 	keepCopy?: boolean;
 	priority: number;
@@ -36,5 +50,10 @@ export type InboxRulesResponse = {
 
 export type RuleFoldersResponse = {
 	folders: RuleFolder[];
+	error?: string;
+};
+
+export type RuleLabelsResponse = {
+	labels: RuleLabel[];
 	error?: string;
 };

@@ -62,7 +62,7 @@ test("labels are keywords on the message's own Email, never Mailboxes or convers
 	const mailboxes = await one("Mailbox/get", {});
 	assert.equal(mailboxes.list.some((mailbox) => mailbox.id === "orders" || mailbox.id.endsWith("~f~orders")), false, "labels are not Mailboxes");
 	const labels = await one("Label/get", {});
-	assert.deepEqual(labels.list, [{ id: "orders", name: "Orders", color: "#2563eb", keyword: "orders", sortOrder: 0 }]);
+	assert.deepEqual(labels.list, [{ id: "orders", mailboxId: "mb-team", name: "Orders", color: "#2563eb", keyword: "orders", sortOrder: 0 }]);
 });
 
 test("a keyword patch labels only that message and creates a missing label from the keyword", async (t) => {
@@ -74,7 +74,7 @@ test("a keyword patch labels only that message and creates a missing label from 
 	assert.deepEqual((await update("a1", { "keywords/rechnungen-2026": true })).updated, { a1: null });
 	assert.deepEqual(await keywords("a1"), ["rechnungen-2026"]);
 	assert.deepEqual(await keywords("a2"), [], "the label is on this message only");
-	assert.deepEqual((await one("Label/get", {})).list, [{ id: sqlite.prepare("SELECT id FROM labels").get().id, name: "rechnungen-2026", color: "#2563eb", keyword: "rechnungen-2026", sortOrder: 0 }]);
+	assert.deepEqual((await one("Label/get", {})).list, [{ id: sqlite.prepare("SELECT id FROM labels").get().id, mailboxId: "mb-team", name: "rechnungen-2026", color: "#2563eb", keyword: "rechnungen-2026", sortOrder: 0 }]);
 
 	await update("a1", { "keywords/rechnungen-2026": false });
 	assert.deepEqual(await keywords("a1"), []);
@@ -196,6 +196,10 @@ test("label changes and label membership reach Email/changes, Label/changes and 
 
 	await update("a1", { "keywords/orders": true });
 	since = await state();
+	await one("Label/set", { update: { [labelId]: { name: "Renamed only" } } });
+	const renamedEmails = await one("Email/changes", { sinceState: since });
+	assert.deepEqual(renamedEmails.updated, [], "a label rename writes no email change rows");
+	since = await state();
 	await one("Label/set", { update: { [labelId]: { keyword: "invoices" } } });
 	const keywordEmails = await one("Email/changes", { sinceState: since });
 	assert.deepEqual(keywordEmails.updated, ["a1"]);
@@ -244,8 +248,34 @@ test("a read-only sharee cannot change labels; a delegate may label only their m
 	assert.equal(reader.sqlite.prepare("SELECT count(*) AS n FROM labels").get().n, 0);
 
 	const delegate = await setup(t, { permission: "send_on_behalf" });
+	const refused = await delegate.update("a1", { "keywords/orders": true });
+	assert.equal(refused.notUpdated.a1.type, "forbidden", "creating a label through a keyword needs full access");
+	assert.equal(delegate.sqlite.prepare("SELECT count(*) AS n FROM labels").get().n, 0);
+	delegate.sqlite.exec("INSERT INTO labels (id, user_id, mailbox_id, name, color, keyword, sort_order, created_at) VALUES ('orders', 'admin', 'mb-team', 'Orders', '#2563eb', 'orders', 0, 1)");
 	assert.deepEqual((await delegate.update("a1", { "keywords/orders": true })).updated, { a1: null });
-	assert.equal((await delegate.one("Label/set", { update: { [delegate.sqlite.prepare("SELECT id FROM labels").get().id]: { name: "Renamed" } } })).notUpdated[delegate.sqlite.prepare("SELECT id FROM labels").get().id].type, "forbidden");
+	assert.equal((await delegate.one("Label/set", { update: { orders: { name: "Renamed" } } })).notUpdated.orders.type, "forbidden");
+});
+
+test("a keyword longer than the label name limit keeps its full keyword and a shortened name", async (t) => {
+	const { sqlite, update, one } = await setup(t);
+	const keyword = "k".repeat(100);
+	assert.deepEqual((await update("a1", { [`keywords/${keyword}`]: true })).updated, { a1: null });
+	const label = sqlite.prepare("SELECT name, keyword FROM labels").get();
+	assert.equal(label.keyword, keyword);
+	assert.equal(label.name, keyword.slice(0, 80));
+	assert.equal(label.name.length, 80);
+	const listed = (await one("Label/get", {})).list[0];
+	assert.equal(listed.keyword, keyword);
+	assert.equal(listed.name, keyword.slice(0, 80));
+});
+
+test("creating labels through keywords is capped at 500 per mailbox", async (t) => {
+	const { sqlite, update } = await setup(t);
+	const insert = sqlite.prepare("INSERT INTO labels (id, user_id, mailbox_id, name, color, keyword, sort_order, created_at) VALUES (?, 'admin', 'mb-team', ?, '#2563eb', ?, 0, 1)");
+	for (let index = 0; index < 500; index += 1) insert.run(`l${index}`, `Label ${index}`, `label-${index}`);
+	const result = await update("a1", { "keywords/one-more": true });
+	assert.equal(result.notUpdated.a1.type, "overQuota");
+	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM labels").get().n, 500);
 });
 
 test("a mailbox-scoped key sees only labels of its own mailboxes", async (t) => {

@@ -79,8 +79,8 @@ export function NotesBody() { return React.createElement("input", { "data-note-i
 	assert.equal(panel(), null, "Escape inside the popover closes it");
 });
 
-test("split-view bulk actions confirm deletes and apply labels without moving mail", async (t) => {
-	globalThis.__bulk = { calls: [], confirmed: [], labels: [], answer: false };
+test("split-view bulk actions confirm deletes and move mail to a folder without labelling it", async (t) => {
+	globalThis.__bulk = { calls: [], confirmed: [], answer: false };
 	const { BulkMessageActionBar } = await loadComponent("extensions/plugin-app-email/src/system/components/messages/bulk-message-action-bar.tsx", {
 		"@/components/language-provider": language,
 		"@/components/ui/confirm-dialog": `export async function confirmDestructive(text) { globalThis.__bulk.confirmed.push(text); return globalThis.__bulk.answer; }`,
@@ -89,10 +89,38 @@ import React from "react";
 export function BulkMessageToolbar({ onAction }) {
 	return React.createElement(React.Fragment, null,
 		React.createElement("button", { "data-delete": true, onClick: () => onAction("delete") }),
-		React.createElement("button", { "data-label": true, onClick: () => onAction("folder", "projects") }));
+		React.createElement("button", { "data-move": true, onClick: () => onAction("folder", "projects") }));
 }`,
-		"@mailflare/plugin-sdk/host/components/messages/utils": `export async function runBulkMessageAction(ids, action) { globalThis.__bulk.calls.push([ids, action]); }`,
-		"../../lib/labels/client": `export async function setConversationLabel(...args) { globalThis.__bulk.labels.push(args); }`,
+		"@mailflare/plugin-sdk/host/components/messages/utils": `export async function runBulkMessageAction(ids, action, notify, folderId) { globalThis.__bulk.calls.push([ids, action, folderId]); }`,
+		"@mailflare/plugin-sdk/host/design-system": `import React from "react";
+export function Dialog({ open, children }) { return open ? children : null; }
+export function DialogContent({ children }) { return React.createElement("div", null, children); }
+export function DialogHeader({ children }) { return React.createElement("div", null, children); }
+export function DialogTitle({ children }) { return React.createElement("h2", null, children); }
+export function DialogDescription({ children }) { return React.createElement("p", null, children); }
+export function Button({ children, ...p }) { return React.createElement("button", p, children); }
+export function Input(p) { return React.createElement("input", p); }
+export function Label({ children, ...p }) { return React.createElement("label", p, children); }
+export function Select(p) { return React.createElement("select", p); }
+export function Checkbox(p) { return React.createElement("input", { type: "checkbox", ...p }); }
+export function ToolbarButton(p) { return React.createElement("button", p); }
+export function SegmentedControl() { return null; }
+export function Switch(p) { return React.createElement("input", { type: "checkbox", ...p }); }
+export function ToolbarDivider() { return null; }
+export function Toolbar({ children, ...p }) { return React.createElement("div", p, children); }
+export function Tooltip({ children }) { return children; }
+export function DropdownMenu({ children }) { return React.createElement("div", null, children); }
+export function DropdownMenuTrigger({ children }) { return children; }
+export function DropdownMenuContent({ children }) { return React.createElement("div", null, children); }
+export function DropdownMenuItem({ children, onSelect }) { return React.createElement("button", { type: "button", onClick: onSelect }, children); }
+export function DropdownMenuLabel({ children }) { return React.createElement("div", null, children); }
+export function DropdownMenuSeparator() { return null; }
+export function DropdownMenuSub({ children }) { return React.createElement("div", null, children); }
+export function DropdownMenuSubTrigger({ children }) { return React.createElement("div", null, children); }
+export function DropdownMenuSubContent({ children }) { return React.createElement("div", null, children); }
+`,
+		"./move-to-folder-dialog": `export function MoveToFolderDialog() { return null; }`,
+		"../labels/message-labels-dialog": `export function MessageLabelsDialog() { return null; }`,
 	});
 	const cleared = [];
 	const container = await mount(t, createElement(BulkMessageActionBar, {
@@ -106,10 +134,11 @@ export function BulkMessageToolbar({ onAction }) {
 
 	globalThis.__bulk.answer = true;
 	await act(async () => { container.querySelector("[data-delete]").click(); });
-	assert.deepEqual(globalThis.__bulk.calls, [[["a", "b"], "delete"]]);
-
-	await act(async () => { container.querySelector("[data-label]").click(); });
-	assert.deepEqual(globalThis.__bulk.labels, [["a", "projects", true], ["b", "projects", true]]);
-	assert.deepEqual(globalThis.__bulk.calls, [[["a", "b"], "delete"]]);
+	await act(async () => { container.querySelector("[data-move]").click(); });
+	assert.deepEqual(globalThis.__bulk.calls, [
+		[["a", "b"], "delete", undefined],
+		[["a", "b"], "folder", "projects"],
+	], "move files the selection into the folder through the shared action, without labelling it");
 	assert.equal(cleared.length, 2);
 });
+

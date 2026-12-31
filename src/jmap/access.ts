@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { folders, mailboxes } from "@mailflare/plugin-sdk/host/db/schema";
 import { listAccessibleMailboxes } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
+import { isMissingColumnError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 import { getMailboxDomainAddresses } from "@mailflare/plugin-sdk/host/lib/mailboxes/domain-addresses";
 import type { AccessibleMailbox, JmapContext } from "./types";
 
@@ -43,18 +44,26 @@ export type JmapFolder = { id: string; mailboxId: string; name: string; color: s
 export async function listFoldersByMailbox(ctx: JmapContext, mailboxIds: string[]): Promise<Map<string, JmapFolder[]>> {
 	const result = new Map<string, JmapFolder[]>();
 	if (mailboxIds.length === 0) return result;
-	const rows = await ctx.db
-		.select({
-			id: folders.id,
-			mailboxId: folders.mailboxId,
-			name: folders.name,
-			color: folders.color,
-			parentId: folders.parentId,
-			sortOrder: folders.sortOrder,
-		})
-		.from(folders)
-		.where(inArray(folders.mailboxId, mailboxIds))
-		.orderBy(asc(folders.sortOrder), asc(folders.name));
+	let rows: Array<{ id: string; mailboxId: string; name: string; color: string; parentId: string | null; sortOrder: number }>;
+	try {
+		rows = await ctx.db
+			.select({
+				id: folders.id,
+				mailboxId: folders.mailboxId,
+				name: folders.name,
+				color: folders.color,
+				parentId: folders.parentId,
+				sortOrder: folders.sortOrder,
+			})
+			.from(folders)
+			.where(inArray(folders.mailboxId, mailboxIds))
+			.orderBy(asc(folders.sortOrder), asc(folders.name));
+	} catch (error) {
+		// Before the migration the folders table has no parent_id/sort_order: Mailbox/get still
+		// answers with roots, roles and counts instead of failing the whole sync.
+		if (!isMissingColumnError(error)) throw error;
+		return result;
+	}
 	for (const row of rows) {
 		const list = result.get(row.mailboxId) ?? [];
 		list.push(row);

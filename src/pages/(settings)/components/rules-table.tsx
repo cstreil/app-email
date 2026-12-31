@@ -83,9 +83,10 @@ export function RulesTable({ crumbs }: { crumbs: SettingsCrumb[] }) {
 		return {
 			key: `inbox:${rule.id}`,
 			icon: rule.action === "forward" ? Forward : rule.action === "spam" ? ShieldAlert : rule.action === "trash" ? Trash2 : Folder,
-			name: condition,
+			name: rule.enabled === false ? `${condition} · ${t("routing.disabled")}` : condition,
 			when: t("rules.whenAfter"),
 			action: inbox.getRuleDestinationLabel(rule),
+			disabled: rule.enabled === false,
 			onEdit: () => inbox.openEditDialog(rule),
 			onDelete: () => inbox.remove.mutate(rule.id),
 		};

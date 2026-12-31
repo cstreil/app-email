@@ -69,10 +69,22 @@ export function parseMailboxPatch(row: MessageRow, patch: Record<string, unknown
  * drafts and never-sent mail only move to Trash and are never turned into sent
  * mail; received mail never moves to Sent and sent mail never moves to Inbox.
  */
-export function planMailboxMove(row: MessageRow, target: MailboxRef): { set: Partial<MessageRow> } | { error: JmapSetError } {
+export function planMailboxMove(row: MessageRow, target: MailboxRef, options: { allowDraftSend?: boolean } = {}): { set: Partial<MessageRow> } | { error: JmapSetError } {
 	const invalid = (description: string) => ({ error: { type: "invalidProperties", properties: ["mailboxIds"], description } });
 	const status = row.status;
-	const neverSent = row.privateDraft || status === "draft" || status === "template" || status === "queued" || status === "failed";
+	const isDraft = status === "draft" || status === "template";
+	const trashedDraft = status === "trash" && row.privateDraft;
+	// A draft in Trash keeps $draft and can be restored to Drafts.
+	if (trashedDraft) {
+		if (target.kind === "role" && target.role === "drafts") return { set: { status: "draft", folderId: null } };
+		if (target.kind === "role" && target.role === "trash") return { set: { status: "trash", folderId: null } };
+		return invalid("A draft in Trash can only be restored to Drafts");
+	}
+	// A successful submission may turn its own draft into the sent message (onSuccessUpdateEmail).
+	if (options.allowDraftSend && isDraft && target.kind === "role" && target.role === "sent") {
+		return { set: { status: "sent", folderId: null, privateDraft: false, read: true } };
+	}
+	const neverSent = row.privateDraft || isDraft || status === "queued" || status === "failed";
 	if (neverSent) {
 		if (target.kind === "role" && target.role === "trash") return { set: { status: "trash", folderId: null } };
 		return invalid(status === "queued" || status === "failed" ? "Scheduled mail cannot be moved" : "Drafts can only be moved to Trash");

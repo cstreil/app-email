@@ -65,12 +65,12 @@ test("Mailbox/get returns nested folders with parentId, stored sortOrder, role, 
 	const work = byId.get(`${TEAM}~f~f-work`);
 	assert.deepEqual(
 		{ parentId: work.parentId, sortOrder: work.sortOrder, role: work.role, totalEmails: work.totalEmails, unreadEmails: work.unreadEmails, totalThreads: work.totalThreads, unreadThreads: work.unreadThreads },
-		{ parentId: ACCOUNT, sortOrder: 5, role: null, totalEmails: 1, unreadEmails: 0, totalThreads: 1, unreadThreads: 0 },
+		{ parentId: ACCOUNT, sortOrder: 12, role: null, totalEmails: 1, unreadEmails: 0, totalThreads: 1, unreadThreads: 0 },
 	);
 	const tax = byId.get(`${TEAM}~f~f-tax`);
 	assert.deepEqual(
 		{ parentId: tax.parentId, sortOrder: tax.sortOrder, totalEmails: tax.totalEmails, unreadEmails: tax.unreadEmails },
-		{ parentId: `${TEAM}~f~f-work`, sortOrder: 2, totalEmails: 1, unreadEmails: 1 },
+		{ parentId: `${TEAM}~f~f-work`, sortOrder: 9, totalEmails: 1, unreadEmails: 1 },
 	);
 	const inbox = byId.get(INBOX);
 	assert.equal(inbox.role, "inbox");
@@ -125,8 +125,8 @@ test("Mailbox/set creates nested folders, including references to a mailbox crea
 	assert.ok(result.created?.child?.id, JSON.stringify(result));
 	assert.equal(result.created.parent.parentId, ACCOUNT);
 	assert.equal(result.created.child.parentId, result.created.parent.id);
-	assert.equal(result.created.parent.sortOrder, 9);
-	assert.equal(result.created.child.sortOrder, 3);
+	assert.equal(result.created.parent.sortOrder, 16);
+	assert.equal(result.created.child.sortOrder, 10);
 	const rows = sqlite.prepare("SELECT id, parent_id, sort_order FROM folders WHERE name IN ('Finanzen', 'Steuer') ORDER BY name").all();
 	assert.equal(rows.length, 2);
 	const childId = result.created.child.id.split("~f~")[1];
@@ -154,6 +154,34 @@ test("Mailbox/set renames, moves and sorts folders, refusing loops and system ma
 	assert.equal(system.notUpdated[INBOX].type, "forbidden");
 	const cross = await one("Mailbox/set", { update: { [folder]: { parentId: `${TEAM}~f~other` } } });
 	assert.equal(cross.notUpdated[folder].type, "invalidProperties");
+});
+
+test("Mailbox/set destroys a parent and its child in one call, deepest first", async (t) => {
+	const { sqlite, one } = await setup(t);
+	const parent = `${TEAM}~f~f-work`;
+	const child = `${TEAM}~f~f-tax`;
+	const result = await one("Mailbox/set", { destroy: [parent, child], onDestroyRemoveEmails: true });
+	assert.deepEqual(result.destroyed.sort(), [parent, child].sort());
+	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM folders").get().n, 0);
+	assert.deepEqual({ ...sqlite.prepare("SELECT status, folder_id FROM messages WHERE id = 'm-tax'").get() }, { status: "trash", folder_id: null });
+});
+
+test("Mailbox/changes reports only changed mailboxes and honours maxChanges", async (t) => {
+	const fixture = await setup(t);
+	const since = await fixture.state();
+	await fixture.one("Email/set", { update: { "m-inbox": { "keywords/$seen": true } } });
+	const ids = new Set();
+	let cursor = since;
+	for (let page = 0; page < 5; page += 1) {
+		const result = await fixture.one("Mailbox/changes", { sinceState: cursor, maxChanges: 1 });
+		const changed = [...result.created, ...result.updated, ...result.destroyed];
+		assert.ok(changed.length <= 1, `maxChanges=1 returned ${changed.length} ids`);
+		for (const id of changed) ids.add(id);
+		assert.deepEqual(result.updatedProperties, ["totalEmails", "unreadEmails", "totalThreads", "unreadThreads"]);
+		cursor = result.newState;
+		if (!result.hasMoreChanges) break;
+	}
+	assert.deepEqual([...ids].sort(), [ACCOUNT, INBOX].sort());
 });
 
 test("Mailbox/set destroy enforces mailboxHasChild, mailboxHasEmail and onDestroyRemoveEmails", async (t) => {

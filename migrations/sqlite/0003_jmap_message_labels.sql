@@ -23,7 +23,7 @@ CREATE TRIGGER `jmap_changes_labels_au` AFTER UPDATE ON `labels` BEGIN
 	VALUES (NEW.mailbox_id, 'label', NEW.id, NULL, 'updated');
 END;
 --> statement-breakpoint
-CREATE TRIGGER `jmap_changes_labels_au_keyword` AFTER UPDATE OF `keyword` ON `labels` BEGIN
+CREATE TRIGGER `jmap_changes_labels_au_keyword` AFTER UPDATE OF `keyword` ON `labels` WHEN NEW.`keyword` IS NOT OLD.`keyword` BEGIN
 	INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, change)
 	SELECT m.mailbox_id, 'email', m.id, coalesce(m.thread_id, m.id), 'updated'
 	FROM message_labels ml JOIN messages m ON m.id = ml.message_id AND m.mailbox_id = ml.mailbox_id

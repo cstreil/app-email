@@ -10,6 +10,7 @@ import {
 	CalendarClock,
 	Clock,
 	FileText,
+	Folder,
 	Inbox,
 	Search,
 	Send,
@@ -39,7 +40,8 @@ import {
 	RECENT_SEARCHES_CHANGED_EVENT,
 	removeRecentSearch,
 } from "./mail-search-recent";
-import { useMailboxFolders } from "../messages/use-mailbox-folders";
+import { useMailboxFolders, useMailboxLabels } from "../messages/use-mailbox-folders";
+import { flattenFolders } from "../folders/folder-utils";
 import { SenderAvatar } from "../messages/sender-avatar";
 
 const SEARCH_DEBOUNCE_MS = 220;
@@ -66,13 +68,14 @@ type PaletteItem =
 	| { type: "mail"; message: Message }
 	| { type: "label"; id: string; name: string; color: string }
 	| { type: "folder"; href: string; name: string; icon: typeof Inbox }
+	| { type: "customFolder"; id: string; name: string; path: string }
 	| { type: "assistant"; query: string };
 
 function highlightTokens(query: string): string[] {
 	return query
 		.toLowerCase()
 		.split(/[^a-zäöüß0-9@._-]+/i)
-		.map((token) => token.replace(/^(?:from|to|subject|label|has|is|after|before|newer|older|category):/, ""))
+		.map((token) => token.replace(/^(?:from|to|subject|label|has|is|after|before|newer|older|category|in):/, ""))
 		.filter((token) => token.length >= 2 && !HIGHLIGHT_STOP[token]);
 }
 
@@ -105,6 +108,15 @@ function todayKeyForZone(): string {
 	return zonedDateFields(new Date(), getUserTimeZone()).toISOString().slice(0, 10);
 }
 
+function operatorValue(input: string, operator: string): string | null {
+	const match = input.match(new RegExp(`(?:^|\\s)${operator}:(?:"([^"]*)"|(\\S+))`, "i"));
+	return match ? (match[1] ?? match[2] ?? "").trim() : null;
+}
+
+function withoutOperators(input: string): string {
+	return input.replace(/(?:^|\s)(?:from|to|subject|label|has|is|after|before|newer|older|category|in):(?:"[^"]*"|\S+)/gi, " ").replace(/\s+/g, " ").trim();
+}
+
 function sevenDaysAgoKey(): string {
 	const date = new Date(Date.now() - 7 * 86_400_000);
 	return zonedDateFields(date, getUserTimeZone()).toISOString().slice(0, 10);
@@ -129,6 +141,7 @@ export function MailSearchInput({
 	const user = useCurrentUser();
 	const userId = user?.id ?? "anonymous";
 	const folders = useMailboxFolders(selectedMailbox?.id);
+	const labels = useMailboxLabels(selectedMailbox?.id);
 	const route = useMemo(() => mailRouteScope(pathname), [pathname]);
 	const { shortcutsEnabled, shortcutsPreferenceLoading } = useShortcuts();
 	const showShortcutHints = shortcutsEnabled && !shortcutsPreferenceLoading;
@@ -145,7 +158,12 @@ export function MailSearchInput({
 	const mobileTriggerRef = useRef<HTMLButtonElement>(null);
 
 	const words = input.trim();
-	const tokens = useMemo(() => highlightTokens(words), [words]);
+	const plainWords = useMemo(() => withoutOperators(words), [words]);
+	const inValue = useMemo(() => operatorValue(words, "in"), [words]);
+	const labelValue = useMemo(() => operatorValue(words, "label"), [words]);
+	const folderQuery = inValue ?? plainWords;
+	const labelQuery = labelValue ?? plainWords;
+	const tokens = useMemo(() => highlightTokens(plainWords || words), [plainWords, words]);
 
 	useEffect(() => {
 		// eslint-disable-next-line react-hooks/set-state-in-effect -- localStorage is only readable on the client.
@@ -264,22 +282,33 @@ export function MailSearchInput({
 	}, [filter, open, route.anyFolder, route.folder, route.folderId, route.labelId, selectedMailbox?.id, words]);
 
 	const matchingLabels = useMemo(
-		() => (words ? folders.filter((folder) => nameMatches(folder.name, words, tokens)) : []),
-		[folders, tokens, words],
+		() => (words && labelQuery ? labels.filter((label) => nameMatches(label.name, labelQuery, tokens)) : []),
+		[labelQuery, labels, tokens, words],
 	);
-	const matchingFolders = useMemo(
-		() => (words ? FOLDERS.filter((folder) => nameMatches(t(folder.labelKey), words, tokens)) : []),
-		[t, tokens, words],
-	);
+	const allFolders = useMemo(() => flattenFolders(folders), [folders]);
+	const matchingCustomFolders = useMemo(() => {
+		if (!words || !folderQuery) return [];
+		if (inValue) {
+			const needle = inValue.toLowerCase();
+			return allFolders.filter((folder) => folder.path.toLowerCase().includes(needle)).slice(0, 6);
+		}
+		return allFolders.filter((folder) => nameMatches(folder.name, folderQuery, tokens) || nameMatches(folder.path, folderQuery, tokens)).slice(0, 6);
+	}, [allFolders, folderQuery, inValue, tokens, words]);
+	const matchingFolders = useMemo(() => {
+		if (!words) return [];
+		const query = folderQuery || words;
+		return FOLDERS.filter((folder) => nameMatches(t(folder.labelKey), query, tokens));
+	}, [folderQuery, t, tokens, words]);
 
 	const items = useMemo<PaletteItem[]>(() => {
 		if (!words) return [];
 		const next: PaletteItem[] = results.map((message) => ({ type: "mail", message }));
 		for (const label of matchingLabels) next.push({ type: "label", id: label.id, name: label.name, color: label.color });
+		for (const folder of matchingCustomFolders) next.push({ type: "customFolder", id: folder.id, name: folder.name, path: folder.path });
 		for (const folder of matchingFolders) next.push({ type: "folder", href: folder.href, name: t(folder.labelKey), icon: folder.icon });
 		if (assistantEnabled && onAskAssistant) next.push({ type: "assistant", query: words });
 		return next;
-	}, [assistantEnabled, matchingFolders, matchingLabels, onAskAssistant, results, t, words]);
+	}, [assistantEnabled, matchingCustomFolders, matchingFolders, matchingLabels, onAskAssistant, results, t, words]);
 
 	useEffect(() => {
 		if (index >= items.length) setIndex(items.length - 1);
@@ -322,7 +351,11 @@ export function MailSearchInput({
 		setOpen(false);
 		setInput("");
 		setIndex(-1);
-		const href = item.type === "label" ? `/labels/${item.id}` : item.href;
+		const href = item.type === "label"
+			? `/labels/${item.id}`
+			: item.type === "customFolder"
+				? `/folders/${item.id}`
+				: item.href;
 		router.push(href);
 	}, [commitSearch, onAskAssistant, remember, router, setQuery, words]);
 
@@ -350,15 +383,18 @@ export function MailSearchInput({
 	}
 
 	const mailboxAddress = selectedMailbox ? `${selectedMailbox.localPart}@${selectedMailbox.hostname}` : user?.email ?? "";
-	const firstLabel = folders[0];
-	// At most five chips, so they fit on one line in the 640 px search panel.
+	const firstLabel = labels[0];
+	const firstFolder = allFolders[0];
+	// At most six chips, so they still fit on one line in the 640 px search panel.
 	const suggestions: Array<{ label: string; value: string }> = [
 		{ label: t("list.unread"), value: "is:unread" },
 		{ label: t("search.suggestionAttachment"), value: "has:attachment" },
 		...(mailboxAddress ? [{ label: t("search.suggestionFrom"), value: `from:${mailboxAddress}` }] : []),
 		...(firstLabel ? [{ label: t("search.suggestionLabel", { name: firstLabel.name }), value: `label:"${firstLabel.name}"` }] : []),
+		{ label: "in:inbox", value: "in:inbox" },
+		...(firstFolder ? [{ label: `in:"${firstFolder.path}"`, value: `in:"${firstFolder.path}"` }] : []),
 		{ label: t("search.suggestionLast7Days"), value: `after:${sevenDaysAgoKey()}` },
-	].slice(0, 5);
+	].slice(0, 6);
 	const todayKey = todayKeyForZone();
 
 	return (
@@ -568,11 +604,36 @@ export function MailSearchInput({
 											})}
 										</>
 									)}
+									{matchingCustomFolders.length > 0 && (
+										<>
+											<h3 className="m-0 px-3 pb-1.5 pt-4 text-[13px] font-medium tracking-normal text-fg-secondary md:pt-3">{t("search.folders")}</h3>
+											{matchingCustomFolders.map((folder, folderIndex) => {
+												const rowIndex = results.length + matchingLabels.length + folderIndex;
+												const selected = index === rowIndex;
+												return (
+													<button
+														key={`custom-folder-${folder.id}`}
+														id={`mail-search-row-${rowIndex}`}
+														type="button"
+														role="option"
+														aria-selected={selected}
+														onMouseEnter={() => setIndex(rowIndex)}
+														onClick={() => pick({ type: "customFolder", id: folder.id, name: folder.name, path: folder.path })}
+														className={clsx("flex min-h-[48px] w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left text-fg transition-colors md:min-h-[42px]", selected ? "bg-accent-selected" : "hover:bg-accent-selected")}
+													>
+														<span className="grid w-[18px] shrink-0 place-items-center text-fg-secondary"><Folder size={18} style={folder.color ? { color: folder.color } : undefined} aria-hidden="true" /></span>
+														<span className="min-w-0 flex-1 truncate text-[15px] font-normal md:text-sm">{highlightText(folder.name, tokens)}</span>
+														{folder.parentPath && <span className="min-w-0 max-w-[45%] truncate text-xs text-fg-muted">{highlightText(folder.parentPath, tokens)}</span>}
+													</button>
+												);
+											})}
+										</>
+									)}
 									{matchingFolders.length > 0 && (
 										<>
 											<h3 className="m-0 px-3 pb-1.5 pt-4 text-[13px] font-medium tracking-normal text-fg-secondary md:pt-3">{t("search.folders")}</h3>
 											{matchingFolders.map((folder, folderIndex) => {
-												const rowIndex = results.length + matchingLabels.length + folderIndex;
+												const rowIndex = results.length + matchingLabels.length + matchingCustomFolders.length + folderIndex;
 												const FolderIcon = folder.icon;
 												const item: PaletteItem = { type: "folder", href: folder.href, name: t(folder.labelKey), icon: folder.icon };
 												const selected = index === rowIndex;
@@ -595,7 +656,7 @@ export function MailSearchInput({
 											})}
 										</>
 									)}
-									{!loading && results.length === 0 && matchingLabels.length === 0 && matchingFolders.length === 0 && (
+									{!loading && results.length === 0 && matchingLabels.length === 0 && matchingCustomFolders.length === 0 && matchingFolders.length === 0 && (
 										<p className="px-3 pb-3.5 pt-4 text-sm text-fg-secondary">{t("search.noResults", { query: words })}</p>
 									)}
 									{assistantEnabled && onAskAssistant && (

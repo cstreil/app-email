@@ -6,7 +6,7 @@ import { confirmDestructive, alertDialog } from "@mailflare/plugin-sdk/host/comp
 import { useRouter } from "next/navigation";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent, PointerEvent as ReactPointerEvent } from "react";
-import { Archive, Calendar04, ChevronLeft, ChevronRight, Mail, MailOpen, Paperclip, Search, Star, Trash2, X } from "@mailflare/plugin-sdk/host/components/icons";
+import { Archive, Calendar04, ChevronLeft, ChevronRight, Folder, Mail, MailOpen, Paperclip, Search, Star, Trash2, X } from "@mailflare/plugin-sdk/host/components/icons";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
 import { Button } from "@mailflare/plugin-sdk/host/components/ui/button";
 import { Checkbox } from "@mailflare/plugin-sdk/host/components/ui/checkbox";
@@ -23,7 +23,6 @@ import { useMessageCounts } from "@mailflare/plugin-sdk/host/hooks/use-message-c
 import { useMessages } from "../../hooks/use-messages";
 import type { BulkMessageAction } from "@mailflare/plugin-sdk/host/app/api/messages/bulk/types";
 import type { Message, MessageListFilter } from "@mailflare/plugin-sdk/host/hooks/types";
-import { setMessageDragData } from "@mailflare/plugin-sdk/host/lib/messages/drag-utils";
 import { BulkMessageToolbar } from "./bulk-message-toolbar";
 import { MessageListRefreshButton } from "./message-list-refresh-button";
 import { useMessageListState } from "./message-list-state";
@@ -35,12 +34,18 @@ import { SwipeableRow } from "./swipeable-row";
 import { MessageListRowActions } from "./message-list-row-actions";
 import { getRowActionMessageIds, getRowDragMessageIds, getRowMessageIds } from "./message-row-ids-utils";
 import { dispatchMessageCountsDelta, toggleMessageStar } from "./message-list-row-actions-utils";
+import { canLabelMailbox, canManageMailbox } from "@mailflare/plugin-sdk/host/lib/mailboxes/permissions";
 import { useMessageNavigation } from "./message-navigation";
 import { rememberOpenedUnreadMessage } from "./message-detail-navigation-utils";
 import { ReadingLayoutMenu, ReadingLayoutSwitch, useReaderHeaderEnd } from "./reading-layout-menu";
 import { useConversationView } from "@mailflare/plugin-sdk/host/components/messages/use-conversation-view";
 import { PluginListIndicators } from "../../plugins/list-indicators";
-import { setConversationLabel } from "../../lib/labels/client";
+import { useMailboxFolders } from "./use-mailbox-folders";
+import { setMessageDragData } from "@mailflare/plugin-sdk/host/lib/messages/drag-utils";
+import { endMailDrag, startMailDrag } from "./mail-drag";
+import { focusMessageRow, messagePlaceText } from "./organize-actions";
+import { MoveToFolderDialog } from "./move-to-folder-dialog";
+import { MessageLabelsDialog } from "../labels/message-labels-dialog";
 import { useListFilter, withListFilter } from "./use-list-filter";
 import { SearchMark } from "../mail-search/search-mark";
 import { RowLabels } from "./row-labels";
@@ -145,6 +150,11 @@ function MessageListRowComponent({
 	canMovePromotions = false,
 	selecting = false,
 	filter = "all",
+	folderPlace,
+	onMoveTo,
+	onOpenLabels,
+	canManage = true,
+	canLabel = true,
 }: MessageListRowProps) {
 	const { t } = useLanguage();
 	const [read, setRead] = useState(message.read);
@@ -164,9 +174,10 @@ function MessageListRowComponent({
 	);
 	const unread = isMessageListRowUnread(rowMessage);
 	const folder = rowFolder(config, message);
-	const draggable = config.folder === "inbox" && isInboundRow(config, message);
+	// A full-access mailbox can drag mail onto folders; send_on_behalf can only drop it on labels.
+	const draggable = (canManage || canLabel) && config.folder !== "drafts" && config.folder !== "scheduled";
 	// The newest message of a label row may be the person's own reply; the sender column still reads as sent mail.
-	const party = getMessageParty(rowMessage, config.labelId && message.direction === "outbound" ? "sent" : folder, currentAccountName, t);
+	const party = getMessageParty(rowMessage, message.direction === "outbound" && folder !== "drafts" ? "sent" : folder, currentAccountName, t);
 	const preview = getMessagePreview(rowMessage, folder, t);
 	const subject = message.subject ?? t("list.noSubject");
 	const href = withListFilter(`${config.hrefPrefix}/${message.id}`, filter);
@@ -325,7 +336,7 @@ function MessageListRowComponent({
 		</label>
 	);
 
-	const starButton = (extraClass: string, visibleOnMobile = false) => (
+	const starButton = (extraClass: string, visibleOnMobile = false) => (!canLabel ? null : (
 		<button
 			type="button"
 			aria-label={t("message.star")}
@@ -345,7 +356,7 @@ function MessageListRowComponent({
 		>
 			<Star size={16} weight={starred ? "fill" : undefined} className={starred ? "" : "text-fg-secondary"} aria-hidden="true" />
 		</button>
-	);
+	));
 
 	const timeLabel = message.scheduledAt ? formatScheduledSendTime(message.scheduledAt, t) : formatMessageListTimestamp(message.createdAt, todayKey);
 	const linkPrefetchProps = config.folder === "drafts" ? {} : {
@@ -357,7 +368,8 @@ function MessageListRowComponent({
 	};
 	const ariaLabel = `${party}: ${subject}${unread ? `, ${t("list.unread")}` : ""}`;
 
-	const rowActions = (compact ? showCompactRowActions : true) && supportsRowActions(folder) && isInboundRow(config, message) && (
+	const rowMessageIds = getRowMessageIds(message);
+	const rowActions = (compact ? showCompactRowActions : true) && supportsRowActions(folder) && (isInboundRow(config, message) || !!config.labelId || !!config.folderId) && (
 		<MessageListRowActions
 			message={rowMessage}
 			folder={folder}
@@ -367,6 +379,8 @@ function MessageListRowComponent({
 			onSnoozeChange={onSnoozeChange}
 			promotionTarget={promotionTarget}
 			onPromotionMove={moveToCategory}
+			onMoveTo={onMoveTo ? () => onMoveTo(rowMessageIds) : undefined}
+			onOpenLabels={onOpenLabels ? () => onOpenLabels(rowMessageIds) : undefined}
 		/>
 	);
 
@@ -374,7 +388,10 @@ function MessageListRowComponent({
 		const compactRow = (
 			<div
 				role={swipeable ? undefined : "listitem"}
-				className={clsx("group relative rounded-row bg-(--row-bg) transition-colors duration-100", rowSurface, draggable && "cursor-grab active:cursor-grabbing")}
+				data-message-id={message.id}
+				data-message-ids={message.threadMessageIds?.join(" ") ?? message.id}
+				tabIndex={-1}
+				className={clsx("group relative rounded-row bg-(--row-bg) outline-none transition-colors duration-100", rowSurface, draggable && "cursor-grab active:cursor-grabbing")}
 				onMouseDown={onRowMouseDown}
 				onPointerDown={onRowPointerDown}
 				onPointerMove={onRowPointerMove}
@@ -383,12 +400,16 @@ function MessageListRowComponent({
 				draggable={draggable}
 				onDragStart={(event) => {
 					if (!draggable) return;
-					setMessageDragData(event.dataTransfer, { messageIds: dragMessageIds ?? getRowDragMessageIds(message) });
+					const ids = dragMessageIds ?? getRowDragMessageIds(message);
+					setMessageDragData(event.dataTransfer, { messageIds: ids });
+					event.dataTransfer.effectAllowed = "copyMove";
+					startMailDrag({ kind: "messages", messageIds: ids });
 				}}
+				onDragEnd={() => endMailDrag()}
 			>
 				<Link
 					href={href}
-					draggable={false}
+					draggable={draggable}
 					onClick={onLinkClick}
 					{...linkPrefetchProps}
 					aria-current={active ? "true" : undefined}
@@ -442,6 +463,12 @@ function MessageListRowComponent({
 								</span>
 							)}
 							{promotionChip}
+							{folderPlace && (
+								<span title={folderPlace} className="inline-flex min-w-0 max-w-[38%] shrink items-center gap-1 text-[12px] text-fg-muted">
+									<Folder size={12} className="shrink-0" aria-hidden="true" />
+									<span className="truncate">{folderPlace}</span>
+								</span>
+							)}
 							<RowLabels labels={message.labels} className="max-w-[55%] shrink" />
 						</span>
 					</div>
@@ -458,12 +485,12 @@ function MessageListRowComponent({
 					className: "bg-primary",
 					onTrigger: () => void runRowAction(read ? "unread" : "read").catch(() => undefined),
 				}}
-				endAction={{
+				endAction={canManage ? {
 					label: t("common.archive"),
 					icon: Archive,
 					className: "bg-success-accent",
 					onTrigger: () => void runRowAction("archive").catch(() => undefined),
-				}}
+				} : undefined}
 			>
 				{compactRow}
 			</SwipeableRow>
@@ -473,7 +500,10 @@ function MessageListRowComponent({
 	return (
 		<div
 			role="listitem"
-			className={clsx(rowBase, "h-11")}
+			data-message-id={message.id}
+			data-message-ids={message.threadMessageIds?.join(" ") ?? message.id}
+			tabIndex={-1}
+			className={clsx(rowBase, "h-11 outline-none")}
 			onMouseDown={onRowMouseDown}
 			onPointerDown={onRowPointerDown}
 			onPointerMove={onRowPointerMove}
@@ -482,12 +512,16 @@ function MessageListRowComponent({
 			draggable={draggable}
 			onDragStart={(event) => {
 				if (!draggable) return;
-				setMessageDragData(event.dataTransfer, { messageIds: dragMessageIds ?? getRowDragMessageIds(message) });
+				const ids = dragMessageIds ?? getRowDragMessageIds(message);
+				setMessageDragData(event.dataTransfer, { messageIds: ids });
+				event.dataTransfer.effectAllowed = "copyMove";
+				startMailDrag({ kind: "messages", messageIds: ids });
 			}}
+			onDragEnd={() => endMailDrag()}
 		>
 			<Link
 				href={href}
-				draggable={false}
+				draggable={draggable}
 				onClick={onLinkClick}
 				{...linkPrefetchProps}
 				aria-current={active ? "true" : undefined}
@@ -517,6 +551,12 @@ function MessageListRowComponent({
 					<span className={clsx("max-w-[62%] shrink-0 truncate text-sm tracking-[-0.003em] text-fg", unread ? "font-[550]" : "font-normal")}>{subject}</span>
 					<span className="min-w-0 flex-1 truncate text-[13.5px] tracking-[-0.002em] text-fg-secondary">{preview}</span>
 					{promotionChip}
+					{folderPlace && (
+						<span title={folderPlace} className="inline-flex min-w-0 max-w-[22%] shrink items-center gap-1 text-[12px] text-fg-muted">
+							<Folder size={12} className="shrink-0" aria-hidden="true" />
+							<span className="truncate">{folderPlace}</span>
+						</span>
+					)}
 					{rowActions}
 				</div>
 				<RowLabels labels={message.labels} className="col-start-5 hidden min-w-0 min-[1080px]:flex" />
@@ -548,6 +588,8 @@ export function MessageFolderPage({
 	const { t } = useLanguage();
 	const title = config.titleKey ? t(config.titleKey) : config.title;
 	const { selectedMailbox, isLoading: mailboxesLoading } = useSelectedMailbox();
+	const canManage = canManageMailbox(selectedMailbox?.permission);
+	const canLabel = canLabelMailbox(selectedMailbox?.permission);
 	const { query, setQuery } = useMailSearch();
 	const { filter, setFilter } = useListFilter();
 	const router = useRouter();
@@ -567,6 +609,8 @@ export function MessageFolderPage({
 	const [internalOffset, setInternalOffset] = useState(0);
 	const [internalSelectedMessages, setInternalSelectedMessages] = useState<SelectedMessage[]>([]);
 	const [pendingBulkAction, setPendingBulkAction] = useState(false);
+	const [organizeDialog, setOrganizeDialog] = useState<{ kind: "move" | "labels"; messageIds: string[] } | null>(null);
+	const organizeReturnIdRef = useRef<string | null>(null);
 	const [emptyingFolder, setEmptyingFolder] = useState(false);
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [openingMessageId, setOpeningMessageId] = useState<string | null>(null);
@@ -663,6 +707,7 @@ export function MessageFolderPage({
 		if (scrollElement) scrollElement.scrollTop = 0;
 	}, [viewKey, scrollElement]);
 	const { counts, isLoading: countsLoading } = useMessageCounts(selectedMailbox?.id, !mailboxesLoading);
+	const mailboxFolders = useMailboxFolders(selectedMailbox?.id);
 	const { mailboxes: accessibleMailboxes } = useSelectedMailbox();
 	const getPromotionMode = useCallback((message: Message): "show" | "separate" | undefined => counts.promotionModes?.[message.mailboxId ?? ""], [counts.promotionModes]);
 	// Only received mail in Inbox or Promotions moves between them, in mailboxes with Promotions on that the user manages.
@@ -678,10 +723,12 @@ export function MessageFolderPage({
 	const headerIcons = config.headerIcons ?? [];
 	const hasActiveQuery = !!query.trim();
 	const hasActiveFilter = filter !== "all";
-	const labelKey = config.labelId ?? config.folderId;
-	const folderCount = labelKey
-		? counts.customFolders[labelKey]
-		: counts.folders[config.folder];
+	const showFolderPlace = hasActiveQuery || !!config.labelId || config.folder === "starred";
+	const folderCount = config.labelId
+		? counts.labels?.[config.labelId] ?? counts.customFolders[config.labelId]
+		: config.folderId
+			? counts.customFolders[config.folderId]
+			: counts.folders[config.folder];
 	const titleTotal = folderCount?.total ?? total;
 	const titleUnread = folderCount?.unread ?? 0;
 	const mailboxAddress = getMailboxAddress(selectedMailbox);
@@ -717,6 +764,41 @@ export function MessageFolderPage({
 		[messages],
 	);
 	const selectedDragIds = useMemo(() => expandDragIds(selectedIds), [expandDragIds, selectedIds]);
+	const organizeIds = useCallback(() => {
+		const fromSelection = expandSelectedIds(selectedIds);
+		if (fromSelection.length > 0) return fromSelection;
+		return selectedMessageId ? [selectedMessageId] : [];
+	}, [expandSelectedIds, selectedIds, selectedMessageId]);
+
+	useEffect(() => {
+		const onShortcut = (event: Event) => {
+			const detail = (event as CustomEvent<string>).detail;
+			if (detail !== "move" && detail !== "labels") return;
+			if (detail === "move" ? !canManage : !canLabel) return;
+			const ids = organizeIds();
+			if (ids.length === 0) return;
+			organizeReturnIdRef.current = ids[0] ?? null;
+			setOrganizeDialog({ kind: detail, messageIds: ids });
+		};
+		window.addEventListener("mailflare:mail-shortcut", onShortcut);
+		return () => window.removeEventListener("mailflare:mail-shortcut", onShortcut);
+	}, [canLabel, canManage, organizeIds]);
+
+	const openOrganize = useCallback((kind: "move" | "labels", messageIds: string[]) => {
+		if (kind === "move" && !canManage) return;
+		if (kind === "labels" && !canLabel) return;
+		if (messageIds.length > 0) {
+			organizeReturnIdRef.current = messageIds[0] ?? null;
+			setOrganizeDialog({ kind, messageIds });
+		}
+	}, [canLabel, canManage]);
+
+	function closeOrganizeDialog() {
+		setOrganizeDialog(null);
+		const id = organizeReturnIdRef.current;
+		organizeReturnIdRef.current = null;
+		focusMessageRow(id ?? undefined);
+	}
 
 	// A split-layout list keeps this state in MessageSplitLayout, which resets
 	// it when the list view changes. Standalone lists (drafts) own it here.
@@ -854,16 +936,6 @@ export function MessageFolderPage({
 
 	async function runSelectedAction(action: BulkMessageAction, folderId?: string) {
 		if (selectedIds.length === 0) return;
-		if (action === "folder" && folderId) {
-			setPendingBulkAction(true);
-			try {
-				await Promise.all(expandSelectedIds(selectedIds).map((id) => setConversationLabel(id, folderId, true)));
-				setSelectedMessages([]);
-			} finally {
-				setPendingBulkAction(false);
-			}
-			return;
-		}
 		if (action === "delete") {
 			const ids = expandSelectedIds(selectedIds);
 			if (!await confirmDestructive(getPermanentDeleteConfirmText(ids.length, t))) return;
@@ -926,7 +998,7 @@ export function MessageFolderPage({
 			onError={() => setActionError(t("list.refreshFailed"))}
 		/>
 	);
-	const emptyFolderButton = permanentDeleteFolder && (
+	const emptyFolderButton = permanentDeleteFolder && canManage && (
 		<Tooltip label={getEmptyFolderLabel(permanentDeleteFolder, t)}>
 			<Button
 				type="button"
@@ -979,6 +1051,11 @@ export function MessageFolderPage({
 				canMovePromotions={canMovePromotions(message)}
 				selecting={selectedIds.length > 0}
 				filter={filter}
+				folderPlace={showFolderPlace ? (messagePlaceText(message, mailboxFolders, t) ?? undefined) : undefined}
+				onMoveTo={canManage ? (ids) => openOrganize("move", ids) : undefined}
+				onOpenLabels={canLabel ? (ids) => openOrganize("labels", ids) : undefined}
+				canManage={canManage}
+				canLabel={canLabel}
 			/>
 		);
 		if (!rowMode) return row;
@@ -1028,6 +1105,22 @@ export function MessageFolderPage({
 		</div>
 	);
 
+	const organizeDialogs = (
+		<>
+			<MoveToFolderDialog
+				open={organizeDialog?.kind === "move"}
+				onOpenChange={(open) => { if (!open) closeOrganizeDialog(); }}
+				messageIds={organizeDialog?.messageIds ?? []}
+				onDone={() => { setSelectedMessages([]); closeOrganizeDialog(); }}
+			/>
+			<MessageLabelsDialog
+				open={organizeDialog?.kind === "labels"}
+				onOpenChange={(open) => { if (!open) closeOrganizeDialog(); }}
+				messageIds={organizeDialog?.messageIds ?? []}
+			/>
+		</>
+	);
+
 	const filterOptions = [
 		{ value: "all" as const, label: t("filter.all") },
 		{ value: "unread" as const, label: t("list.unread") },
@@ -1074,13 +1167,28 @@ export function MessageFolderPage({
 	) : (
 		<div className="flex flex-1 flex-col items-center justify-center px-7 pb-16 pt-10 text-center">
 			<span className="mb-4 grid size-16 shrink-0 place-items-center rounded-full bg-field text-fg-secondary">
-				<config.icon size={28} aria-hidden="true" />
+				<config.icon size={28} style={config.iconColor ? { color: config.iconColor } : undefined} aria-hidden="true" />
 			</span>
 			<h2 className="mb-1.5 text-base font-semibold tracking-[-0.012em] text-fg">{t("list.emptyTitle")}</h2>
 			<p className="max-w-[264px] text-[13.5px] leading-normal text-fg-secondary">{config.emptyTextKey ? t(config.emptyTextKey) : config.emptyText}</p>
-			{config.hrefPrefix !== "/inbox" && (
-				<Link href="/inbox" className="mt-2.5 rounded-lg px-2.5 py-2 text-[13.5px] font-medium text-accent hover:underline">{t("navigation.inbox")}</Link>
-			)}
+			<div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+				{config.parentId && (
+					<Link href={`/folders/${encodeURIComponent(config.parentId)}`} className="rounded-lg px-2.5 py-2 text-[13.5px] font-medium text-accent hover:underline">{config.parentPath}</Link>
+				)}
+				{config.subfolders?.map((subfolder) => (
+					<Link
+						key={subfolder.id}
+						href={`/folders/${encodeURIComponent(subfolder.id)}`}
+						className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-[13.5px] font-medium text-accent hover:underline"
+					>
+						<Folder size={15} aria-hidden="true" />
+						{subfolder.name}
+					</Link>
+				))}
+				{config.hrefPrefix !== "/inbox" && !config.parentId && (
+					<Link href="/inbox" className="rounded-lg px-2.5 py-2 text-[13.5px] font-medium text-accent hover:underline">{t("navigation.inbox")}</Link>
+				)}
+			</div>
 		</div>
 	);
 
@@ -1109,6 +1217,9 @@ export function MessageFolderPage({
 									onClearSelection={() => setSelectedMessages([])}
 									pending={pendingBulkAction}
 									folder={config.folderId ? undefined : config.folder}
+									selectedIds={expandSelectedIds(selectedIds)}
+									onOpenMove={(ids) => openOrganize("move", ids)}
+									onOpenLabels={(ids) => openOrganize("labels", ids)}
 								/>
 							</div>
 							<ToolbarButton label={t("common.clearSelection")} icon={<X size={14} />} onClick={() => setSelectedMessages([])} disabled={pendingBulkAction} className="size-8" />
@@ -1118,8 +1229,13 @@ export function MessageFolderPage({
 						<div className="flex flex-col gap-2">
 							<div className="flex min-h-8 min-w-0 items-center gap-2.5">
 								<div className="flex min-w-0 flex-1 items-center gap-2">
-									<h1 className="m-0 min-w-0 shrink truncate text-base font-semibold tracking-[-0.015em] text-fg">{displayTitle}</h1>
+									<h1 title={displayTitle} className="m-0 min-w-0 shrink truncate text-base font-semibold tracking-[-0.015em] text-fg">{displayTitle}</h1>
 									<SearchMark />
+									{!hasActiveQuery && config.parentId && (
+										<Link href={`/folders/${encodeURIComponent(config.parentId)}`} aria-label={t("folders.parentFolder", { name: config.parentPath ?? "" })} title={t("folders.parentFolder", { name: config.parentPath ?? "" })} className="grid size-7 shrink-0 place-items-center rounded-lg text-fg-secondary hover:bg-surface-muted hover:text-fg">
+											<ChevronLeft size={15} className="rtl:rotate-180" aria-hidden="true" />
+										</Link>
+									)}
 								</div>
 								<div className="flex shrink-0 items-center gap-0.5 text-fg-secondary">
 									{emptyFolderButton}
@@ -1134,8 +1250,14 @@ export function MessageFolderPage({
 					) : (
 						<div className="flex min-w-0 flex-1 items-center gap-3">
 							<div className="flex min-w-0 items-center gap-2">
-								<h1 className="m-0 truncate text-base font-semibold tracking-[-0.015em] text-fg">{displayTitle}</h1>
+								<h1 title={displayTitle} className="m-0 truncate text-base font-semibold tracking-[-0.015em] text-fg">{displayTitle}</h1>
 								<SearchMark />
+								{!hasActiveQuery && config.parentId && (
+									<Link href={`/folders/${encodeURIComponent(config.parentId)}`} aria-label={t("folders.parentFolder", { name: config.parentPath ?? "" })} title={t("folders.parentFolder", { name: config.parentPath ?? "" })} className="inline-flex min-w-0 shrink items-center gap-0.5 rounded-lg px-1 py-0.5 text-xs font-medium text-fg-secondary hover:bg-surface-muted hover:text-fg">
+										<ChevronLeft size={13} className="rtl:rotate-180" aria-hidden="true" />
+										<span className="max-w-28 truncate">{config.parentPath}</span>
+									</Link>
+								)}
 							</div>
 							<div className="flex shrink-0 items-center gap-3">
 								{filterControl}
@@ -1191,6 +1313,7 @@ export function MessageFolderPage({
 					emptyContent
 				)}
 			</div>
+			{organizeDialogs}
 		</div>
 	);
 }

@@ -1,9 +1,17 @@
 "use client";
 
-import { redirect, usePathname } from "next/navigation";
+import { useParams } from "next/navigation";
+import { MessageSplitLayout } from "../../../../system/components/messages/message-split-layout";
+import { useFolderConfig } from "../../../../system/components/messages/use-custom-folder-config";
 
-/** Folders were renamed to labels. Old links land on the same list. */
-export default function CustomFolderLayout(_props: { children: React.ReactNode }) {
-	const pathname = usePathname();
-	return redirect(pathname.replace(/^\/folders(?=\/)/, "/labels"));
+export default function FolderLayout({
+	children,
+}: {
+	children: React.ReactNode;
+}) {
+	const params = useParams<{ folderId: string }>();
+	const config = useFolderConfig(params.folderId);
+	if (!config) return null;
+
+	return <MessageSplitLayout config={config}>{children}</MessageSplitLayout>;
 }

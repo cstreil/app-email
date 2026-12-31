@@ -583,7 +583,7 @@ CREATE TABLE `labels` (
 	`mailbox_id` varchar(191) NOT NULL,
 	`name` longtext NOT NULL,
 	`color` longtext NOT NULL DEFAULT ('#2563eb'),
-	`keyword` varchar(191) NOT NULL,
+	`keyword` varchar(255) NOT NULL,
 	`sort_order` bigint NOT NULL DEFAULT 0,
 	`created_at` bigint NOT NULL,
 	CONSTRAINT `labels_id` PRIMARY KEY(`id`)
@@ -616,3 +616,98 @@ ALTER TABLE `message_labels` ADD CONSTRAINT `message_labels_mailbox_id_mailboxes
 CREATE INDEX `message_labels_message_idx` ON `message_labels` (`message_id`);
 --> statement-breakpoint
 CREATE INDEX `message_labels_mailbox_idx` ON `message_labels` (`mailbox_id`);
+--> statement-breakpoint
+-- Mailbox counts change with every message insert, delete, place move, flag or visibility change.
+-- Each row names one affected JMAP mailbox (`mailbox`, `mailbox~role` or `mailbox~f~folder`).
+CREATE TRIGGER `jmap_mailbox_counts_messages_ai` AFTER INSERT ON `messages` FOR EACH ROW
+BEGIN
+	DECLARE place_id varchar(512);
+	IF NEW.`mailbox_id` IS NOT NULL THEN
+		SET place_id = CASE
+			WHEN NEW.`folder_id` IS NOT NULL THEN concat(NEW.`mailbox_id`, '~f~', NEW.`folder_id`)
+			WHEN NEW.`status` IN ('sent', 'queued', 'failed') THEN concat(NEW.`mailbox_id`, '~sent')
+			WHEN NEW.`status` IN ('draft', 'template') THEN concat(NEW.`mailbox_id`, '~drafts')
+			WHEN NEW.`status` = 'received' THEN concat(NEW.`mailbox_id`, '~inbox')
+			WHEN NEW.`status` = 'archived' THEN concat(NEW.`mailbox_id`, '~archive')
+			WHEN NEW.`status` = 'spam' THEN concat(NEW.`mailbox_id`, '~junk')
+			WHEN NEW.`status` = 'trash' THEN concat(NEW.`mailbox_id`, '~trash')
+			ELSE NULL END;
+		INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, `change`)
+		VALUES (NEW.`mailbox_id`, 'mailboxCount', NEW.`mailbox_id`, NEW.`id`, 'updated');
+		IF place_id IS NOT NULL THEN
+			INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, `change`)
+			VALUES (NEW.`mailbox_id`, 'mailboxCount', place_id, NEW.`id`, 'updated');
+		END IF;
+	END IF;
+END;
+--> statement-breakpoint
+CREATE TRIGGER `jmap_mailbox_counts_messages_ad` AFTER DELETE ON `messages` FOR EACH ROW
+BEGIN
+	DECLARE place_id varchar(512);
+	IF OLD.`mailbox_id` IS NOT NULL THEN
+		SET place_id = CASE
+			WHEN OLD.`folder_id` IS NOT NULL THEN concat(OLD.`mailbox_id`, '~f~', OLD.`folder_id`)
+			WHEN OLD.`status` IN ('sent', 'queued', 'failed') THEN concat(OLD.`mailbox_id`, '~sent')
+			WHEN OLD.`status` IN ('draft', 'template') THEN concat(OLD.`mailbox_id`, '~drafts')
+			WHEN OLD.`status` = 'received' THEN concat(OLD.`mailbox_id`, '~inbox')
+			WHEN OLD.`status` = 'archived' THEN concat(OLD.`mailbox_id`, '~archive')
+			WHEN OLD.`status` = 'spam' THEN concat(OLD.`mailbox_id`, '~junk')
+			WHEN OLD.`status` = 'trash' THEN concat(OLD.`mailbox_id`, '~trash')
+			ELSE NULL END;
+		INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, `change`)
+		VALUES (OLD.`mailbox_id`, 'mailboxCount', OLD.`mailbox_id`, OLD.`id`, 'updated');
+		IF place_id IS NOT NULL THEN
+			INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, `change`)
+			VALUES (OLD.`mailbox_id`, 'mailboxCount', place_id, OLD.`id`, 'updated');
+		END IF;
+	END IF;
+END;
+--> statement-breakpoint
+CREATE TRIGGER `jmap_mailbox_counts_messages_au` AFTER UPDATE ON `messages` FOR EACH ROW
+BEGIN
+	DECLARE old_place varchar(512);
+	DECLARE new_place varchar(512);
+	IF NOT (OLD.`mailbox_id` <=> NEW.`mailbox_id`
+		AND OLD.`folder_id` <=> NEW.`folder_id`
+		AND OLD.`status` <=> NEW.`status`
+		AND OLD.`read` <=> NEW.`read`
+		AND OLD.`direction` <=> NEW.`direction`
+		AND OLD.`thread_id` <=> NEW.`thread_id`
+		AND OLD.`private_draft` <=> NEW.`private_draft`) THEN
+		SET old_place = CASE
+			WHEN OLD.`folder_id` IS NOT NULL THEN concat(OLD.`mailbox_id`, '~f~', OLD.`folder_id`)
+			WHEN OLD.`status` IN ('sent', 'queued', 'failed') THEN concat(OLD.`mailbox_id`, '~sent')
+			WHEN OLD.`status` IN ('draft', 'template') THEN concat(OLD.`mailbox_id`, '~drafts')
+			WHEN OLD.`status` = 'received' THEN concat(OLD.`mailbox_id`, '~inbox')
+			WHEN OLD.`status` = 'archived' THEN concat(OLD.`mailbox_id`, '~archive')
+			WHEN OLD.`status` = 'spam' THEN concat(OLD.`mailbox_id`, '~junk')
+			WHEN OLD.`status` = 'trash' THEN concat(OLD.`mailbox_id`, '~trash')
+			ELSE NULL END;
+		SET new_place = CASE
+			WHEN NEW.`folder_id` IS NOT NULL THEN concat(NEW.`mailbox_id`, '~f~', NEW.`folder_id`)
+			WHEN NEW.`status` IN ('sent', 'queued', 'failed') THEN concat(NEW.`mailbox_id`, '~sent')
+			WHEN NEW.`status` IN ('draft', 'template') THEN concat(NEW.`mailbox_id`, '~drafts')
+			WHEN NEW.`status` = 'received' THEN concat(NEW.`mailbox_id`, '~inbox')
+			WHEN NEW.`status` = 'archived' THEN concat(NEW.`mailbox_id`, '~archive')
+			WHEN NEW.`status` = 'spam' THEN concat(NEW.`mailbox_id`, '~junk')
+			WHEN NEW.`status` = 'trash' THEN concat(NEW.`mailbox_id`, '~trash')
+			ELSE NULL END;
+		IF OLD.`mailbox_id` IS NOT NULL AND NOT (OLD.`mailbox_id` <=> NEW.`mailbox_id`) THEN
+			INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, `change`)
+			VALUES (OLD.`mailbox_id`, 'mailboxCount', OLD.`mailbox_id`, OLD.`id`, 'updated');
+		END IF;
+		IF NEW.`mailbox_id` IS NOT NULL THEN
+			INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, `change`)
+			VALUES (NEW.`mailbox_id`, 'mailboxCount', NEW.`mailbox_id`, NEW.`id`, 'updated');
+		END IF;
+		IF OLD.`mailbox_id` IS NOT NULL AND old_place IS NOT NULL THEN
+			INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, `change`)
+			VALUES (OLD.`mailbox_id`, 'mailboxCount', old_place, OLD.`id`, 'updated');
+		END IF;
+		IF NEW.`mailbox_id` IS NOT NULL AND new_place IS NOT NULL
+			AND (NOT (OLD.`mailbox_id` <=> NEW.`mailbox_id`) OR NOT (old_place <=> new_place)) THEN
+			INSERT INTO jmap_changes (mailbox_id, object_type, object_id, thread_id, `change`)
+			VALUES (NEW.`mailbox_id`, 'mailboxCount', new_place, NEW.`id`, 'updated');
+		END IF;
+	END IF;
+END;

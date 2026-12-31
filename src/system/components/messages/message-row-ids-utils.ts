@@ -4,7 +4,7 @@ import type { BulkMessageAction } from "@mailflare/plugin-sdk/host/app/api/messa
 
 export type MessageRowIds = Pick<Message, "id" | "threadMessageIds" | "inboundMessageIds">;
 
-/** The messages of the row an action acts on. */
+/** The messages of the row an action acts on: every message the conversation row stands for in this list. */
 export function getRowMessageIds(message: MessageRowIds): string[] {
 	return message.threadMessageIds ?? [message.id];
 }
@@ -15,7 +15,7 @@ export function getRowActionMessageIds(message: MessageRowIds, action: RowMessag
 	return getRowMessageIds(message);
 }
 
-/** A drag from the page of a label carries only the inbound mail of its conversations. */
+/** A drag carries the messages the row stands for in this list. */
 export function getRowDragMessageIds(message: MessageRowIds): string[] {
-	return message.inboundMessageIds !== undefined ? message.inboundMessageIds : getRowMessageIds(message);
+	return getRowMessageIds(message);
 }

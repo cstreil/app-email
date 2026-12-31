@@ -1,11 +1,13 @@
 "use client";
 
-import { useConversationLabels } from "../../lib/labels/client";
+import { useMessageLabels } from "../../lib/labels/client";
+import type { LabelChip } from "@mailflare/plugin-sdk/host/lib/labels/types";
 import { cn } from "@mailflare/plugin-sdk/host/lib/utils";
 
-/** The labels on the open conversation, as a quiet line of dots and names above the subject. */
-export function ConversationLabels({ messageId, className }: { messageId: string; className?: string }) {
-	const { labels } = useConversationLabels(messageId, true);
+/** The labels of the open message, as a quiet line of dots and names above the subject. */
+export function ConversationLabels({ messageId, labels: initialLabels, className }: { messageId: string; labels?: LabelChip[]; className?: string }) {
+	const loaded = useMessageLabels(messageId, true);
+	const labels = loaded.length > 0 ? loaded : (initialLabels ?? []);
 	if (!labels.length) return null;
 	return (
 		<div className={cn("flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[13px] font-medium leading-[18px] text-fg-secondary", className)}>

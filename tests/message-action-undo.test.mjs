@@ -144,7 +144,7 @@ test("undo is skipped when a later action changed the same field", () => {
 	assert.equal(m.planUndoRecord(record(previous, applied), target({ status: "trash" }), { canRead: true, canManage: true }, null).reason, "stale");
 	// A different field changed later does not block restoring the action's field.
 	const starredLater = target({ status: "archived", starred: true });
-	assert.deepEqual(m.planUndoRecord(record(previous, applied), starredLater, { canRead: true, canManage: true }, null).patch, { status: "received" });
+	assert.deepEqual(m.planUndoRecord(record(previous, applied), starredLater, { canRead: true, canManage: true }, null).patch, { status: "received", folderId: null });
 });
 
 test("a mixed undo restores eligible messages and reports the rest", () => {

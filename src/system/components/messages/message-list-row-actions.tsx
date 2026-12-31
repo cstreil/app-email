@@ -2,18 +2,21 @@
 
 import { memo, useState } from "react";
 import type { ReactNode } from "react";
-import { Archive, ArchiveRestore, Clock, Inbox, Mail, MailOpen, ShieldCheck, Tag, Trash2, Undo2 } from "@mailflare/plugin-sdk/host/components/icons";
+import { Archive, ArchiveRestore, Clock, FolderMove, Inbox, Mail, MailOpen, MoreVertical, ShieldCheck, Tag, Trash2, Undo2 } from "@mailflare/plugin-sdk/host/components/icons";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
 import { Button } from "@mailflare/plugin-sdk/host/components/ui/button";
 import { confirmDestructive } from "@mailflare/plugin-sdk/host/components/ui/confirm-dialog";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@mailflare/plugin-sdk/host/components/ui/dialog";
 import { Input } from "@mailflare/plugin-sdk/host/components/ui/input";
 import { Tooltip } from "@mailflare/plugin-sdk/host/components/ui/tooltip";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@mailflare/plugin-sdk/host/design-system";
 import type { MessageListRowActionsProps } from "@mailflare/plugin-sdk/host/components/messages/types";
 import { MessageUnsubscribeButton } from "./unsubscribe-button";
 import type { SnoozePreset } from "./message-list-row-actions-utils";
 import { getSnoozePresets, isMessageSnoozed, snoozeMessage, unsnoozeMessage } from "./message-list-row-actions-utils";
 import { getUserTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
+import { useOptionalSelectedMailbox } from "@mailflare/plugin-sdk/host/components/mailbox-provider";
+import { canManageMailbox } from "@mailflare/plugin-sdk/host/lib/mailboxes/permissions";
 
 type PrimaryAction = {
 	label: string;
@@ -22,8 +25,12 @@ type PrimaryAction = {
 	disabled?: boolean;
 };
 
-function MessageListRowActionsComponent({ message, folder = "inbox", folderId, onAction, compact = false, onSnoozeChange, promotionTarget, onPromotionMove }: MessageListRowActionsProps) {
+function MessageListRowActionsComponent({ message, folder = "inbox", folderId, onAction, compact = false, onSnoozeChange, promotionTarget, onPromotionMove, onMoveTo, onOpenLabels }: MessageListRowActionsProps) {
 	const { t } = useLanguage();
+	const mailboxContext = useOptionalSelectedMailbox();
+	const selectedMailbox = mailboxContext?.selectedMailbox ?? null;
+	const mailboxes = mailboxContext?.mailboxes ?? [];
+	const canManage = canManageMailbox(mailboxes.find((mailbox) => mailbox.id === message.mailboxId)?.permission ?? selectedMailbox?.permission);
 	const [snoozeOpen, setSnoozeOpen] = useState(false);
 	const [snoozedUntil, setSnoozedUntil] = useState("");
 	const [snoozePresets, setSnoozePresets] = useState<SnoozePreset[]>([]);
@@ -34,10 +41,10 @@ function MessageListRowActionsComponent({ message, folder = "inbox", folderId, o
 	// The row leaves these folders through a state change, so offering the same
 	// move as a secondary action would be a no-op or a misleading duplicate.
 	const canMarkRead = folder !== "spam" && folder !== "trash";
-	const canSnooze = folder === "inbox" && !folderId;
-	const canArchive = folder === "snoozed";
-	const canTrash = folder !== "spam" && folder !== "trash";
-	const canDeleteForever = folder === "spam" || folder === "trash";
+	const canSnooze = canManage && folder === "inbox" && !folderId;
+	const canArchive = canManage && folder === "snoozed";
+	const canTrash = canManage && folder !== "spam" && folder !== "trash";
+	const canDeleteForever = canManage && (folder === "spam" || folder === "trash");
 	const canMoveCategory = !!promotionTarget && !!onPromotionMove;
 	const moveCategoryLabel = promotionTarget === "inbox" ? t("promotions.move.toInbox") : t("promotions.move.toPromotions");
 	const MoveCategoryIcon = promotionTarget === "inbox" ? Inbox : Tag;
@@ -128,19 +135,21 @@ function MessageListRowActionsComponent({ message, folder = "inbox", folderId, o
 				{message.hasUnsubscribe && (
 					<MessageUnsubscribeButton key={message.id} messageId={message.id} variant="row" iconOnly={compact} />
 				)}
-				<Tooltip label={primaryAction.label}>
-					<Button
-						type="button"
-						variant="ghost"
-						size="icon"
-						disabled={primaryAction.disabled}
-						onClick={primaryAction.onClick}
-						aria-label={primaryAction.label}
-						className={compact ? "size-5 shrink-0 rounded-[5px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg" : "size-7 shrink-0 rounded-[7px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg"}
-					>
-						{primaryAction.icon}
-					</Button>
-				</Tooltip>
+				{canManage && (
+					<Tooltip label={primaryAction.label}>
+						<Button
+							type="button"
+							variant="ghost"
+							size="icon"
+							disabled={primaryAction.disabled}
+							onClick={primaryAction.onClick}
+							aria-label={primaryAction.label}
+							className={compact ? "size-5 shrink-0 rounded-[5px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg" : "size-7 shrink-0 rounded-[7px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg"}
+						>
+							{primaryAction.icon}
+						</Button>
+					</Tooltip>
+				)}
 				{canArchive && (
 					<Tooltip label={t("common.archive")}>
 						<Button type="button" variant="ghost" size="icon" className={compact ? "size-5 shrink-0 rounded-[5px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg" : "size-7 shrink-0 rounded-[7px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg"} onClick={() => void onAction("archive")} aria-label={t("common.archive")}>
@@ -188,6 +197,34 @@ function MessageListRowActionsComponent({ message, folder = "inbox", folderId, o
 							<Clock className="h-4 w-4" />
 						</Button>
 					</Tooltip>
+				)}
+				{(onMoveTo || onOpenLabels) && (
+					<DropdownMenu>
+						<DropdownMenuTrigger asChild>
+							<Button
+								type="button"
+								variant="ghost"
+								size="icon"
+								aria-label={t("common.moreActions")}
+								title={t("common.moreActions")}
+								className={compact ? "size-5 shrink-0 rounded-[5px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg" : "size-7 shrink-0 rounded-[7px] p-0 text-fg-secondary hover:bg-surface-muted hover:text-fg"}
+							>
+								<MoreVertical className="h-4 w-4" />
+							</Button>
+						</DropdownMenuTrigger>
+						<DropdownMenuContent variant="raised" sideOffset={4} className="w-48">
+							{onMoveTo && (
+								<DropdownMenuItem icon={<FolderMove size={16} />} onSelect={() => onMoveTo(message.threadMessageIds ?? [message.id])}>
+									{t("common.moveTo")}…
+								</DropdownMenuItem>
+							)}
+							{onOpenLabels && (
+								<DropdownMenuItem icon={<Tag size={16} />} onSelect={() => onOpenLabels(message.threadMessageIds ?? [message.id])}>
+									{t("navigation.labels")}
+								</DropdownMenuItem>
+							)}
+						</DropdownMenuContent>
+					</DropdownMenu>
 				)}
 			</div>
 

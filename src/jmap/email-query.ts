@@ -1,13 +1,16 @@
 import { aliasedTable, and, asc, desc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, ne, not, notInArray, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
+import { dialectOf } from "@mailflare/plugin-sdk/host/db/introspect";
 import { labels, mailboxPromotionSettings, messageAttachments, messageLabels, messages } from "@mailflare/plugin-sdk/host/db/schema";
 import { inFolder, inSystemFolder } from "@mailflare/plugin-sdk/host/lib/messages/place";
-import { concatText, containsLike, escapeLike, insensitiveLike as like, matchEverything, matchNothing } from "@mailflare/plugin-sdk/host/db/sql";
+import { concatText, containsLike, escapeLike, inList, insensitiveLike as like, matchEverything, matchNothing } from "@mailflare/plugin-sdk/host/db/sql";
 import { KEYWORD_DRAFT, KEYWORD_FLAGGED, KEYWORD_PROMOTION, KEYWORD_SEEN } from "./constants";
 import { invalidArguments, unsupportedFilter } from "./errors";
 import { normalizeMessageId } from "@mailflare/plugin-sdk/host/lib/email/threading";
 import { decodeMailboxRef, LABELLESS_STATUSES } from "./ids";
 import type { Comparator, Filter, FilterCondition, MailboxRef } from "./types";
+
+type Dialect = ReturnType<typeof dialectOf>;
 
 function placeOfRole(role: "inbox" | "sent" | "drafts" | "archive" | "junk" | "trash"): "inbox" | "sent" | "drafts" | "archive" | "spam" | "trash" {
 	if (role === "junk") return "spam";
@@ -23,17 +26,22 @@ export function mailboxRefCondition(ref: MailboxRef): SQL {
 }
 
 /**
- * RFC 8621 §4.4.1 `inMailboxOtherThan`: the message is in at least one mailbox that is not listed.
- * `refs` are the listed mailboxes of one address; mail of other addresses always matches.
+ * RFC 8621 §4.4.1 `inMailboxOtherThan`: the message must be in at least one Mailbox
+ * that is not listed. A message is in exactly one JMAP Mailbox, so it matches when
+ * none of the listed mailbox ids is the place it is in. Mail of other Mailflare
+ * mailboxes, drafts and folder mail of the same mailbox all stay in the result
+ * unless their own place is listed.
  */
-function outsideMailboxes(mailboxId: string, refs: MailboxRef[]): SQL {
-	const base = eq(messages.mailboxId, mailboxId);
-	if (refs.some((ref) => ref.kind === "account")) return not(base);
-	const listedFolders = refs.flatMap((ref) => (ref.kind === "folder" ? [ref.folderId] : []));
-	const listedRoles = refs.flatMap((ref) => (ref.kind === "role" ? [inSystemFolder(placeOfRole(ref.role))] : []));
-	const inUnlistedRole = listedRoles.length ? and(sql`${messages.folderId} is null`, not(or(...listedRoles)!)) : sql`${messages.folderId} is null`;
-	const inUnlistedFolder = listedFolders.length ? and(sql`${messages.folderId} is not null`, notInArray(messages.folderId, listedFolders)) : sql`${messages.folderId} is not null`;
-	return or(not(base), inUnlistedRole, inUnlistedFolder)!;
+function outsideMailboxes(ids: unknown, accessible: Set<string>): SQL | undefined {
+	if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) throw invalidArguments("inMailboxOtherThan must be an array of mailbox ids");
+	const listed: SQL[] = [];
+	for (const id of ids as string[]) {
+		const ref = decodeMailboxRef(id);
+		// An id that is unknown or outside the key's scope cannot be the place of any visible message.
+		if (!ref || !accessible.has(ref.mailboxId)) continue;
+		listed.push(mailboxRefCondition(ref));
+	}
+	return listed.length ? not(or(...listed)!) : undefined;
 }
 
 type MessagesTable = typeof messages;
@@ -59,8 +67,11 @@ export function keywordCondition(keyword: string, present: boolean, table: Messa
 			return present ? or(eq(table.read, true), eq(table.direction, "outbound"))! : and(eq(table.read, false), eq(table.direction, "inbound"))!;
 		case KEYWORD_FLAGGED:
 			return eq(table.starred, present);
-		case KEYWORD_DRAFT:
-			return present ? inArray(table.status, ["draft", "template"]) : notInArray(table.status, ["draft", "template"]);
+		case KEYWORD_DRAFT: {
+			// A draft keeps its $draft keyword while it sits in Trash so it can be restored to Drafts.
+			const isDraft = or(inArray(table.status, ["draft", "template"]), and(eq(table.status, "trash"), eq(table.privateDraft, true)))!;
+			return present ? isDraft : not(isDraft);
+		}
 		case KEYWORD_PROMOTION:
 			// `primary` (a manual move to Inbox) counts as absent, like an unclassified row, and so does everything in a mailbox whose mode is off.
 			return present ? and(eq(table.category, "promotions"), promotionsOn(table))! : or(isNull(table.category), ne(table.category, "promotions"), not(promotionsOn(table)))!;
@@ -84,30 +95,51 @@ export function threadHasMessage(keyword: string, present: boolean, viewerId: st
 
 /**
  * RFC 8621 §4.4.1 `header`: `[name]` means the header is present, `[name, value]`
- * that its value equals that string. Only the headers Mailflare keeps as columns
- * can be matched, and Message-IDs compare without their angle brackets because
- * inbound rows store them with and outbound rows without.
+ * that its value equals that string without regard to case. Only the headers
+ * Mailflare keeps as columns can be matched, and Message-IDs compare without
+ * their angle brackets because inbound rows store them with and outbound rows
+ * without.
  */
 function headerCondition(header: string[]): SQL {
-	if (!Array.isArray(header) || header.length < 1 || header.length > 2 || typeof header[0] !== "string") {
+	if (!Array.isArray(header) || header.length < 1 || header.length > 2 || typeof header[0] !== "string" || (header.length === 2 && typeof header[1] !== "string")) {
 		throw invalidArguments("header must be [name] or [name, value]");
 	}
 	const name = header[0].trim().toLowerCase();
-	const value = header.length === 2 ? normalizeMessageId(String(header[1])) : null;
+	const value = header.length === 2 ? normalizeMessageId(header[1])?.toLowerCase() ?? null : null;
 	switch (name) {
 		case "message-id":
 			if (header.length === 1) return isNotNull(messages.providerMessageId);
-			return value ? inArray(messages.providerMessageId, [value, `<${value}>`]) : matchNothing;
+			return value ? inArray(sql<string>`lower(${messages.providerMessageId})`, [value, `<${value}>`]) : matchNothing;
 		case "in-reply-to":
 			if (header.length === 1) return isNotNull(messages.inReplyTo);
-			return value ? inArray(messages.inReplyTo, [value, `<${value}>`]) : matchNothing;
+			return value ? inArray(sql<string>`lower(${messages.inReplyTo})`, [value, `<${value}>`]) : matchNothing;
 		case "references":
 			if (header.length === 1) return isNotNull(messages.references);
 			// The column is the space-joined chain, so pad both sides to match whole ids only.
-			return value ? like(concatText(' ', sql`coalesce(${messages.references}, '')`, ' '), `% ${escapeLike(value)} %`) : matchNothing;
+			return value ? like(sql`lower(${concatText(' ', sql`coalesce(${messages.references}, '')`, ' ')})`, `% ${escapeLike(value)} %`) : matchNothing;
 		default:
 			throw unsupportedFilter(`Cannot filter on the ${header[0]} header`);
 	}
+}
+
+const SUPPORTED_CONDITIONS = new Set([
+	"inMailbox", "inMailboxOtherThan", "before", "after", "minSize", "maxSize",
+	"hasKeyword", "notKeyword", "allInThreadHaveKeyword", "someInThreadHaveKeyword", "noneInThreadHaveKeyword",
+	"text", "from", "to", "cc", "bcc", "subject", "body", "hasAttachment", "header",
+]);
+
+/** Octets of a text column in UTF-8, matching `Email/get.size` on all three dialects. */
+function utf8Octets(column: SQL, dialect: Dialect): SQL {
+	if (dialect === "postgres") return sql`octet_length(coalesce(${column}, ''))`;
+	if (dialect === "mysql") return sql`length(coalesce(${column}, ''))`;
+	return sql`length(cast(coalesce(${column}, '') as blob))`;
+}
+
+/** The `size` property of `Email/get` as a SQL expression: bodies in UTF-8 octets plus live attachment sizes. */
+export function emailSizeSql(dialect: Dialect = "sqlite"): SQL {
+	const bodyBytes = sql`(${utf8Octets(sql`${messages.textBody}`, dialect)} + ${utf8Octets(sql`${messages.htmlBody}`, dialect)})`;
+	const attachmentBytes = sql`coalesce((SELECT sum(${messageAttachments.size}) FROM ${messageAttachments} WHERE ${messageAttachments.messageId} = ${messages.id} AND ${messageAttachments.trashedAt} is null), 0)`;
+	return sql`(${bodyBytes} + ${attachmentBytes})`;
 }
 
 function requireKeyword(value: unknown, field: string): string {
@@ -115,40 +147,70 @@ function requireKeyword(value: unknown, field: string): string {
 	return value;
 }
 
-function conditionToSql(condition: FilterCondition, accessible: Set<string>, viewerId: string): SQL[] {
+function textCondition(value: unknown, field: string): string | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "string") throw invalidArguments(`${field} must be a string`);
+	return value || undefined;
+}
+
+function dateCondition(value: unknown, field: string): Date | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "string" || !value.trim()) throw invalidArguments(`${field} must be a UTC date`);
+	const date = new Date(value);
+	if (Number.isNaN(date.getTime())) throw invalidArguments(`${field} must be a UTC date`);
+	return date;
+}
+
+function sizeCondition(value: unknown, field: string): number | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw invalidArguments(`${field} must be an unsigned integer`);
+	return value;
+}
+
+function conditionToSql(condition: FilterCondition, accessible: Set<string>, viewerId: string, dialect: Dialect): SQL[] {
+	for (const key of Object.keys(condition)) {
+		if (!SUPPORTED_CONDITIONS.has(key)) throw unsupportedFilter(`Unsupported filter condition: ${key}`);
+	}
+	if (condition.inMailbox !== undefined && typeof condition.inMailbox !== "string") throw invalidArguments("inMailbox must be a mailbox id");
+	if (condition.hasAttachment !== undefined && typeof condition.hasAttachment !== "boolean") throw invalidArguments("hasAttachment must be a boolean");
 	const parts: SQL[] = [];
 	if (condition.inMailbox !== undefined) {
 		const ref = decodeMailboxRef(condition.inMailbox);
 		if (!ref || !accessible.has(ref.mailboxId)) throw invalidArguments(`Unknown mailbox ${condition.inMailbox}`);
 		parts.push(mailboxRefCondition(ref));
 	}
-	if (condition.inMailboxOtherThan) {
-		const listed = new Map<string, MailboxRef[]>();
-		for (const id of condition.inMailboxOtherThan) {
-			const ref = decodeMailboxRef(id);
-			if (ref && accessible.has(ref.mailboxId)) listed.set(ref.mailboxId, [...(listed.get(ref.mailboxId) ?? []), ref]);
-		}
-		for (const [mailboxId, refs] of listed) parts.push(outsideMailboxes(mailboxId, refs));
+	if (condition.inMailboxOtherThan !== undefined) {
+		const outside = outsideMailboxes(condition.inMailboxOtherThan, accessible);
+		if (outside) parts.push(outside);
 	}
-	if (condition.before) parts.push(lt(messages.createdAt, new Date(condition.before)));
-	if (condition.after) parts.push(gte(messages.createdAt, new Date(condition.after)));
+	const before = dateCondition(condition.before, "before");
+	if (before) parts.push(lt(messages.createdAt, before));
+	const after = dateCondition(condition.after, "after");
+	if (after) parts.push(gte(messages.createdAt, after));
 	if (condition.hasKeyword !== undefined) parts.push(keywordCondition(requireKeyword(condition.hasKeyword, "hasKeyword"), true));
 	if (condition.notKeyword !== undefined) parts.push(keywordCondition(requireKeyword(condition.notKeyword, "notKeyword"), false));
 	// RFC 8621 §4.4.1: the thread keyword conditions look at every message of the thread.
 	if (condition.someInThreadHaveKeyword !== undefined) parts.push(threadHasMessage(requireKeyword(condition.someInThreadHaveKeyword, "someInThreadHaveKeyword"), true, viewerId));
 	if (condition.allInThreadHaveKeyword !== undefined) parts.push(not(threadHasMessage(requireKeyword(condition.allInThreadHaveKeyword, "allInThreadHaveKeyword"), false, viewerId)));
 	if (condition.noneInThreadHaveKeyword !== undefined) parts.push(not(threadHasMessage(requireKeyword(condition.noneInThreadHaveKeyword, "noneInThreadHaveKeyword"), true, viewerId)));
-	if (condition.from) parts.push(containsLike(messages.fromAddr, condition.from));
-	if (condition.to) parts.push(containsLike(messages.toAddr, condition.to));
-	if (condition.cc) parts.push(containsLike(sql`coalesce(${messages.ccAddr}, '')`, condition.cc));
-	if (condition.bcc) parts.push(containsLike(sql`coalesce(${messages.bccAddr}, '')`, condition.bcc));
-	if (condition.subject) parts.push(containsLike(sql`coalesce(${messages.subject}, '')`, condition.subject));
-	if (condition.body) parts.push(or(
-		containsLike(sql`coalesce(${messages.textBody}, '')`, condition.body),
-		containsLike(sql`coalesce(${messages.htmlBody}, '')`, condition.body),
+	const from = textCondition(condition.from, "from");
+	if (from) parts.push(containsLike(messages.fromAddr, from));
+	const to = textCondition(condition.to, "to");
+	if (to) parts.push(containsLike(messages.toAddr, to));
+	const cc = textCondition(condition.cc, "cc");
+	if (cc) parts.push(containsLike(sql`coalesce(${messages.ccAddr}, '')`, cc));
+	const bcc = textCondition(condition.bcc, "bcc");
+	if (bcc) parts.push(containsLike(sql`coalesce(${messages.bccAddr}, '')`, bcc));
+	const subject = textCondition(condition.subject, "subject");
+	if (subject) parts.push(containsLike(sql`coalesce(${messages.subject}, '')`, subject));
+	const body = textCondition(condition.body, "body");
+	if (body) parts.push(or(
+		containsLike(sql`coalesce(${messages.textBody}, '')`, body),
+		containsLike(sql`coalesce(${messages.htmlBody}, '')`, body),
 	)!);
-	if (condition.text) {
-		const pattern = `%${escapeLike(condition.text)}%`;
+	const text = textCondition(condition.text, "text");
+	if (text) {
+		const pattern = `%${escapeLike(text)}%`;
 		parts.push(
 			or(
 				like(sql`coalesce(${messages.subject}, '')`, pattern),
@@ -160,36 +222,43 @@ function conditionToSql(condition: FilterCondition, accessible: Set<string>, vie
 			)!,
 		);
 	}
-	if (condition.header) parts.push(headerCondition(condition.header));
+	if (condition.header !== undefined) parts.push(headerCondition(condition.header));
 	if (condition.hasAttachment !== undefined) {
 		const hasOne = exists(
 			sql`(SELECT 1 FROM ${messageAttachments} WHERE ${messageAttachments.messageId} = ${messages.id} AND ${messageAttachments.disposition} = 'attachment')`,
 		);
 		parts.push(condition.hasAttachment ? hasOne : not(hasOne));
 	}
-	if (condition.minSize !== undefined) parts.push(gte(sql`length(coalesce(${messages.textBody}, '')) + length(coalesce(${messages.htmlBody}, ''))`, condition.minSize));
-	if (condition.maxSize !== undefined) parts.push(lt(sql`length(coalesce(${messages.textBody}, '')) + length(coalesce(${messages.htmlBody}, ''))`, condition.maxSize));
+	const minSize = sizeCondition(condition.minSize, "minSize");
+	if (minSize !== undefined) parts.push(gte(emailSizeSql(dialect), minSize));
+	const maxSize = sizeCondition(condition.maxSize, "maxSize");
+	if (maxSize !== undefined) parts.push(lt(emailSizeSql(dialect), maxSize));
 	return parts;
 }
 
 /** FilterOperator trees become nested AND/OR/NOT; a bare condition is an AND of its fields. */
-export function filterToSql(filter: Filter | null | undefined, accessible: Set<string>, viewerId = ""): SQL | undefined {
-	if (!filter) return undefined;
+export function filterToSql(filter: Filter | null | undefined, accessible: Set<string>, viewerId = "", dialect: Dialect = "sqlite"): SQL | undefined {
+	if (filter === null || filter === undefined) return undefined;
+	if (typeof filter !== "object" || Array.isArray(filter)) throw invalidArguments("filter must be an object or null");
 	if ("operator" in filter) {
+		// Validate the operator before empty conditions: an unknown operator must never behave like a match-all.
+		if (filter.operator !== "AND" && filter.operator !== "OR" && filter.operator !== "NOT") {
+			throw invalidArguments(`Unknown operator ${String(filter.operator)}`);
+		}
+		if (!Array.isArray(filter.conditions)) throw invalidArguments("conditions must be an array");
 		// An empty condition (`{}`) matches every email, so it stays a child instead of being dropped (RFC 8621 4.4.1).
-		const children = (filter.conditions ?? []).map((child) => filterToSql(child, accessible, viewerId) ?? matchEverything);
+		const children = filter.conditions.map((child) => filterToSql(child, accessible, viewerId, dialect) ?? matchEverything);
 		if (children.length === 0) return undefined;
 		if (filter.operator === "AND") return and(...children);
 		if (filter.operator === "OR") return or(...children);
 		// RFC 8620 §5.5: NOT matches when none of its conditions match.
-		if (filter.operator === "NOT") return not(or(...children)!);
-		throw invalidArguments(`Unknown operator ${String(filter.operator)}`);
+		return not(or(...children)!);
 	}
-	const parts = conditionToSql(filter, accessible, viewerId);
+	const parts = conditionToSql(filter, accessible, viewerId, dialect);
 	return parts.length ? and(...parts) : undefined;
 }
 
-export function sortToSql(sort: Comparator[] | null | undefined, viewerId = ""): SQL[] {
+export function sortToSql(sort: Comparator[] | null | undefined, viewerId = "", dialect: Dialect = "sqlite"): SQL[] {
 	const comparators = sort && sort.length ? sort : [{ property: "receivedAt", isAscending: false }];
 	return comparators.map((item) => {
 		// RFC 8620 §5.5: isAscending defaults to true when omitted.
@@ -205,7 +274,7 @@ export function sortToSql(sort: Comparator[] | null | undefined, viewerId = ""):
 			case "to":
 				return direction(messages.toAddr);
 			case "size":
-				return direction(sql`length(coalesce(${messages.textBody}, '')) + length(coalesce(${messages.htmlBody}, ''))`);
+				return direction(emailSizeSql(dialect));
 			case "hasKeyword":
 			case "allInThreadHaveKeyword":
 			case "someInThreadHaveKeyword": {

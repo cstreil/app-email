@@ -1,3 +1,4 @@
+import { LIMITS } from "./constants";
 import { invalidArguments, JmapError } from "./errors";
 import type { JmapInvocation } from "./types";
 
@@ -21,6 +22,10 @@ export function validateSetArguments(args: Record<string, unknown>): void {
 	if (args.destroy != null && (!Array.isArray(args.destroy) || args.destroy.some((id) => typeof id !== "string"))) {
 		throw invalidArguments("destroy must be an array of ids");
 	}
+	const objects = (isArgumentObject(args.create) ? Object.keys(args.create).length : 0)
+		+ (isArgumentObject(args.update) ? Object.keys(args.update).length : 0)
+		+ (Array.isArray(args.destroy) ? args.destroy.length : 0);
+	if (objects > LIMITS.maxObjectsInSet) throw new JmapError("requestTooLarge");
 }
 
 export function validateEmailQueryArguments(args: Record<string, unknown>): void {

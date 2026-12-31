@@ -127,7 +127,7 @@ test("Mailbox counts leave out another user's draft and Mailbox/changes ignores 
 	const since = async (id) => `c1:${sqlite.prepare("SELECT max(seq) AS seq FROM jmap_changes").get().seq}:${(await app.currentChangeScope(jmap(db, env, id))).fingerprint}`;
 	const delegateSince = await since("delegate");
 	const authorSince = await since("author");
-	sqlite.prepare("UPDATE messages SET subject = 'Edited' WHERE id = 'draft-1'").run();
+	sqlite.prepare("UPDATE messages SET status = 'trash' WHERE id = 'draft-1'").run();
 	const reader = await app.mailboxChangesSince(jmap(db, env, "delegate"), { sinceState: delegateSince });
 	assert.deepEqual([...reader.created, ...reader.updated, ...reader.destroyed], []);
 	const author = await app.mailboxChangesSince(jmap(db, env, "author"), { sinceState: authorSince });

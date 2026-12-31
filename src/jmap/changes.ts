@@ -4,8 +4,8 @@ import { jmapChangeFloor, jmapChanges, mailboxPromotionSettings, messages } from
 import { greatest } from "@mailflare/plugin-sdk/host/db/sql";
 import { DRAFT_FILTER_PARAMS, draftsVisibleTo } from "@mailflare/plugin-sdk/host/lib/email/draft-access";
 import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
-import { listFoldersByMailbox, listJmapMailboxes } from "./access";
-import { encodeMailboxRef, SYSTEM_ROLES } from "./ids";
+import { listJmapMailboxes } from "./access";
+import { encodeMailboxRef } from "./ids";
 import type { AccessibleMailbox, JmapContext } from "./types";
 import { coalesceChanges, formatState, parseState } from "./changes-utils";
 
@@ -83,7 +83,7 @@ async function loadChangeScope(ctx: JmapContext): Promise<ChangeScope> {
 }
 
 type ChangeRow = { seq: number; mailboxId: string; objectType: string; objectId: string; threadId: string | null; change: string };
-type ChangeObjectType = "email" | "mailbox" | "label";
+type ChangeObjectType = "email" | "mailbox" | "label" | "mailboxCount";
 
 /**
  * Log rows after `sinceState`, or null when the state cannot be continued
@@ -134,7 +134,12 @@ async function rowsSince(
  *    reported as destroyed.
  */
 async function withoutOthersDrafts(ctx: JmapContext, rows: ChangeRow[]): Promise<ChangeRow[]> {
-	const ids = [...new Set(rows.filter((row) => row.objectType === "email").map((row) => row.objectId))];
+	const messageIds = new Set<string>();
+	for (const row of rows) {
+		if (row.objectType === "email") messageIds.add(row.objectId);
+		else if (row.objectType === "mailboxCount" && row.threadId) messageIds.add(row.threadId);
+	}
+	const ids = [...messageIds];
 	if (ids.length === 0) return rows;
 	const hidden = new Set<string>();
 	// D1 allows 100 bound parameters per statement; the draft filter takes some of them.
@@ -148,9 +153,14 @@ async function withoutOthersDrafts(ctx: JmapContext, rows: ChangeRow[]): Promise
 	}
 	const result: ChangeRow[] = [];
 	for (const row of rows) {
-		if (row.objectType !== "email") result.push(row);
-		else if (row.change === "hidden") result.push({ ...row, change: hidden.has(row.objectId) ? "destroyed" : "updated" });
-		else if (!hidden.has(row.objectId)) result.push(row);
+		if (row.objectType === "email") {
+			if (row.change === "hidden") result.push({ ...row, change: hidden.has(row.objectId) ? "destroyed" : "updated" });
+			else if (!hidden.has(row.objectId)) result.push(row);
+		} else if (row.objectType === "mailboxCount") {
+			if (!row.threadId || !hidden.has(row.threadId)) result.push(row);
+		} else {
+			result.push(row);
+		}
 	}
 	return result;
 }
@@ -215,51 +225,27 @@ export async function threadChangesSince(ctx: JmapContext, args: Record<string, 
 const COUNT_PROPERTIES = ["totalEmails", "unreadEmails", "totalThreads", "unreadThreads"];
 
 /**
- * Mailbox changes. Any message change alters counts, so every JMAP mailbox of
- * a touched address is reported updated; folder rows add creations, renames,
- * moves, sort changes and deletions.
+ * Mailbox changes. Count triggers name every JMAP mailbox whose counts changed
+ * (`mailboxCount` rows carry the complete mailbox id); folder triggers name
+ * created, renamed, moved and destroyed folders, and `maxChanges` bounds the
+ * ids returned per call as RFC 8620 §5.2 asks.
  */
 export async function mailboxChangesSince(ctx: JmapContext, args: Record<string, unknown>) {
-	const limit = maxChangesOf(args) * 20;
-	const result = await rowsSince(ctx, args.sinceState, ["email", "mailbox"], limit);
+	const limit = maxChangesOf(args);
+	const result = await rowsSince(ctx, args.sinceState, ["mailbox", "mailboxCount"], limit);
 	if (!result) return cannot();
-	const touched = new Set<string>();
-	const folderChanges: Array<{ id: string; change: string }> = [];
-	const directUpdates = new Set<string>();
+	const changes: Array<{ id: string; change: string }> = [];
 	for (const row of result.rows) {
-		if (row.objectType === "email") {
-			touched.add(row.mailboxId);
-			continue;
-		}
-		if (row.objectId === row.mailboxId) {
-			directUpdates.add(encodeMailboxRef({ kind: "account", mailboxId: row.mailboxId }));
+		if (row.objectType === "mailboxCount") {
+			changes.push({ id: row.objectId, change: row.change });
+		} else if (row.objectId === row.mailboxId) {
+			changes.push({ id: encodeMailboxRef({ kind: "account", mailboxId: row.mailboxId }), change: row.change });
 		} else {
-			folderChanges.push({ id: encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId: row.objectId }), change: row.change });
+			changes.push({ id: encodeMailboxRef({ kind: "folder", mailboxId: row.mailboxId, folderId: row.objectId }), change: row.change });
 		}
 	}
-	const { created, updated, destroyed } = coalesceChanges(folderChanges);
-	const reported = new Set([...created, ...updated, ...destroyed]);
-	const folders = await listFoldersByMailbox(ctx, [...touched]);
-	for (const mailboxId of touched) {
-		const all = [
-			encodeMailboxRef({ kind: "account", mailboxId }),
-			...SYSTEM_ROLES.map((role) => encodeMailboxRef({ kind: "role", mailboxId, role })),
-			...(folders.get(mailboxId) ?? []).map((folder) => encodeMailboxRef({ kind: "folder", mailboxId, folderId: folder.id })),
-		];
-		for (const id of all) {
-			if (!reported.has(id)) {
-				updated.push(id);
-				reported.add(id);
-			}
-		}
-	}
-	for (const id of directUpdates) {
-		if (!reported.has(id)) {
-			updated.push(id);
-			reported.add(id);
-		}
-	}
-	const onlyCounts = result.rows.length > 0 && result.rows.every((row) => row.objectType === "email");
+	const { created, updated, destroyed } = coalesceChanges(changes);
+	const onlyCounts = result.rows.length > 0 && result.rows.every((row) => row.objectType === "mailboxCount");
 	const newState = result.hasMore ? formatState(result.lastSeq, result.scope.fingerprint) : result.scope.state;
 	return { accountId: ctx.accountId, oldState: args.sinceState, newState, hasMoreChanges: result.hasMore, updatedProperties: onlyCounts ? COUNT_PROPERTIES : null, created, updated, destroyed };
 }

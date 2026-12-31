@@ -11,6 +11,7 @@ type MessageKeywordRow = {
 	read: boolean;
 	starred: boolean;
 	category: string | null;
+	privateDraft?: boolean;
 };
 
 export type LabelKeywordPlan = {
@@ -23,23 +24,23 @@ export type LabelKeywordPlan = {
 
 export type KeywordPlanResult = LabelKeywordPlan | { error: JmapSetError };
 
-function keywordCount(row: Pick<MessageKeywordRow, "direction" | "status" | "category">, read: boolean, starred: boolean, labelKeywords: number): number {
+function keywordCount(row: Pick<MessageKeywordRow, "direction" | "status" | "category" | "privateDraft">, read: boolean, starred: boolean, labelKeywords: number): number {
 	let count = labelKeywords;
 	if (read || row.direction === "outbound") count += 1;
 	if (starred) count += 1;
-	if (row.status === "draft") count += 1;
+	if (row.status === "draft" || row.status === "template" || (row.status === "trash" && row.privateDraft)) count += 1;
 	if (row.category === "promotions") count += 1;
 	return count;
 }
 
-export function keywordLimitError(row: Pick<MessageKeywordRow, "direction" | "status" | "category">, read: boolean, starred: boolean, labelKeywords: number): JmapSetError | null {
+export function keywordLimitError(row: Pick<MessageKeywordRow, "direction" | "status" | "category" | "privateDraft">, read: boolean, starred: boolean, labelKeywords: number): JmapSetError | null {
 	return keywordCount(row, read, starred, labelKeywords) > LIMITS.maxKeywordsPerEmail
 		? { type: "tooManyKeywords", description: `A message can have at most ${LIMITS.maxKeywordsPerEmail} keywords` }
 		: null;
 }
 
 /** The label records for a create or import keyword list, creating missing labels. */
-export async function ensureLabelsForKeywords(ctx: JmapContext, mailbox: Pick<AccessibleMailbox, "id" | "userId">, keywords: string[]): Promise<{ labels: JmapLabel[] } | { error: JmapSetError }> {
+export async function ensureLabelsForKeywords(ctx: JmapContext, mailbox: Pick<AccessibleMailbox, "id" | "userId" | "permission">, keywords: string[]): Promise<{ labels: JmapLabel[] } | { error: JmapSetError }> {
 	const labels: JmapLabel[] = [];
 	for (const keyword of keywords) {
 		const ensured = await ensureLabelForKeyword(ctx, mailbox, keyword);
@@ -59,7 +60,7 @@ export async function planKeywordUpdate(
 	ctx: JmapContext,
 	row: MessageKeywordRow,
 	update: KeywordUpdate,
-	mailbox: Pick<AccessibleMailbox, "id" | "userId">,
+	mailbox: Pick<AccessibleMailbox, "id" | "userId" | "permission">,
 	currentLabels: JmapLabel[],
 ): Promise<KeywordPlanResult> {
 	const currentByKeyword = new Map(currentLabels.map((label) => [label.keyword.toLowerCase(), label]));

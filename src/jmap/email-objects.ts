@@ -1,6 +1,7 @@
 import { and, inArray, isNull } from "drizzle-orm";
 import { messageAttachments, messages } from "@mailflare/plugin-sdk/host/db/schema";
 import { parseEmailAddressParts, splitEmailAddressList } from "@mailflare/plugin-sdk/host/lib/email/address";
+import { truncateUtf8 } from "@mailflare/plugin-sdk/host/lib/email/inbound-limits";
 import { htmlToReadableText } from "@mailflare/plugin-sdk/host/lib/email/reply-content-utils";
 import type { PromotionMode } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
 import { KEYWORD_DRAFT, KEYWORD_FLAGGED, KEYWORD_PROMOTION, KEYWORD_SEEN } from "./constants";
@@ -36,7 +37,7 @@ export function keywordsFor(row: MessageRow, modes?: ReadonlyMap<string, Promoti
 	const keywords: Record<string, boolean> = {};
 	if (row.read || row.direction === "outbound") keywords[KEYWORD_SEEN] = true;
 	if (row.starred) keywords[KEYWORD_FLAGGED] = true;
-	if (row.status === "draft" || row.status === "template") keywords[KEYWORD_DRAFT] = true;
+	if (row.status === "draft" || row.status === "template" || (row.status === "trash" && row.privateDraft)) keywords[KEYWORD_DRAFT] = true;
 	if (row.category === "promotions" && row.mailboxId && (modes?.get(row.mailboxId) ?? "off") !== "off") keywords[KEYWORD_PROMOTION] = true;
 	const showsLabels = row.status !== "trash" && row.status !== "spam";
 	if (showsLabels) {
@@ -108,8 +109,11 @@ export function buildEmailObject(row: MessageRow, attachments: AttachmentRow[], 
 	if (options.fetchBodies) {
 		const clip = (value: string) => {
 			const limit = options.maxBodyValueBytes;
-			if (!limit || value.length <= limit) return { value, isEncodingProblem: false, isTruncated: false };
-			return { value: value.slice(0, limit), isEncodingProblem: false, isTruncated: true };
+			// RFC 8621 §4.2: maxBodyValueBytes counts UTF-8 octets, never characters, and never cuts a codepoint.
+			if (!limit || limit <= 0 || new TextEncoder().encode(value).byteLength <= limit) {
+				return { value, isEncodingProblem: false, isTruncated: false };
+			}
+			return { value: truncateUtf8(value, limit), isEncodingProblem: false, isTruncated: true };
 		};
 		if (textPart) bodyValues["1"] = clip(text);
 		if (htmlPart) bodyValues["2"] = clip(html);

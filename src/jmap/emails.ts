@@ -11,6 +11,9 @@ import { resolveThreadId } from "@mailflare/plugin-sdk/host/lib/email/threading"
 import { MAX_ATTACHMENT_COUNT, storeMessageAttachments } from "@mailflare/plugin-sdk/host/lib/email/attachments";
 import { getOutboundAttachmentMaxMb } from "@mailflare/plugin-sdk/host/lib/email/attachment-policy";
 import { deleteMessageWithObjects } from "@mailflare/plugin-sdk/host/lib/email/message-cleanup";
+import { applySpamFeedback } from "@mailflare/plugin-sdk/host/lib/spam/service";
+import type { SessionUser } from "@mailflare/plugin-sdk/host/lib/auth/types";
+import type { MailboxAccessLevel } from "@mailflare/plugin-sdk/host/lib/mailboxes/types";
 import { setMessageLabels } from "@mailflare/plugin-sdk/host/lib/labels/service";
 import { KEYWORD_FLAGGED, KEYWORD_SEEN, LIMITS } from "./constants";
 import { JmapError, invalidArguments } from "./errors";
@@ -20,13 +23,14 @@ import { resolveReplyDraftThread } from "./draft-thread-utils";
 import { buildEmailObject, loadAttachmentsByMessage, resolveHeaderProperty } from "./email-objects";
 import { parseReceivedAt, resolveDraftsMailbox, resolveImportMailbox } from "./email-import-utils";
 import { filterToSql, mailboxRefCondition, sortToSql, tieBreakToSql } from "./email-query";
+import { dialectOf } from "@mailflare/plugin-sdk/host/db/introspect";
 import { getEmailState } from "./state";
 import { cachedForState } from "./state-cache";
 import { loadPromotionModes, type PromotionMode } from "@mailflare/plugin-sdk/host/lib/promotions/settings";
 import { findFolder, listAccessibleMailboxIdSet, listJmapMailboxes } from "./access";
 import { deleteUpload, openUpload, readUpload, storeRawDraftMime, storeRawImportMime } from "./blobs";
 import { labelKeywordsForMessages, labelsOfMessage } from "./labels";
-import { parseKeywordInput, parseKeywordUpdate, splitKeywords } from "./keywords";
+import { parseKeywordInput, parseKeywordUpdate, splitKeywords, type KeywordUpdate } from "./keywords";
 import { ensureLabelsForKeywords, keywordLimitError, planKeywordUpdate, type LabelKeywordPlan } from "./email-keywords";
 import type { AccessibleMailbox, Comparator, EmailAddressObject, Filter, JmapContext, JmapMethodHandler, JmapSetError } from "./types";
 import type { AttachmentContent } from "@mailflare/plugin-sdk/host/lib/email/attachment-types";
@@ -158,7 +162,12 @@ export const emailGet: JmapMethodHandler = async (ctx, args) => {
 
 /** Whether an Email/query answer depends on messages and labels alone, and so only changes when the state does. */
 function cacheableQuery(args: Record<string, unknown>): boolean {
-	return !JSON.stringify(args.filter ?? null).includes('"hasAttachment"');
+	const serialized = JSON.stringify([args.filter ?? null, args.sort ?? null]);
+	// Attachments and the computed size read another table (or rows that its change log may lag), so these queries run fresh.
+	return !serialized.includes('"hasAttachment"')
+		&& !serialized.includes('"minSize"')
+		&& !serialized.includes('"maxSize"')
+		&& !serialized.includes('"size"');
 }
 
 /** How many ordered ids Email/query loads when it has to resolve an anchor or collapse threads. */
@@ -167,10 +176,11 @@ const MATERIALISED_QUERY_LIMIT = 10_000;
 export const emailQuery: JmapMethodHandler = async (ctx, args) => {
 	validateEmailQueryArguments(args);
 	const { ids: accessibleIds, condition } = await scope(ctx);
-	const filter = filterToSql(args.filter as Filter | null | undefined, new Set(accessibleIds), ctx.auth.userId);
+	const dialect = dialectOf(ctx.env.DB);
+	const filter = filterToSql(args.filter as Filter | null | undefined, new Set(accessibleIds), ctx.auth.userId, dialect);
 	const where = filter ? and(condition, filter) : condition;
 	const sort = args.sort as Comparator[] | null | undefined;
-	const order = [...sortToSql(sort, ctx.auth.userId), tieBreakToSql(sort)];
+	const order = [...sortToSql(sort, ctx.auth.userId, dialect), tieBreakToSql(sort)];
 	const collapse = !!args.collapseThreads;
 	const limit = Math.min(Math.max(Number(args.limit ?? LIMITS.maxQueryLimit), 0), LIMITS.maxQueryLimit);
 	let position = Number(args.position ?? 0);
@@ -358,32 +368,65 @@ async function createDraft(ctx: JmapContext, value: Record<string, unknown>, wri
 		inReplyTo: Array.isArray(value.inReplyTo) ? (value.inReplyTo as string[])[0] ?? null : null,
 		references,
 	};
+	if (!structured) {
+		for (const part of parts.attachments) {
+			if (!part || typeof part !== "object" || typeof part.blobId !== "string" || !part.blobId) {
+				return { error: { type: "invalidProperties", properties: ["attachments"], description: "Each attachment needs a blobId" } };
+			}
+		}
+	}
 	const uploads: AttachmentContent[] = [];
 	const missingBlobs: string[] = [];
+	const claimedUploadIds = new Set<string>();
 	const maxMb = parts.attachments.length ? await getOutboundAttachmentMaxMb(ctx.env) : 0;
-	let remainingBytes = maxMb * 1_000_000;
+	const adminBytes = maxMb * 1_000_000;
+	const maxBytes = Math.min(adminBytes, LIMITS.maxSizeAttachmentsPerEmail);
+	const tooLarge = () => ({
+		error: {
+			type: "tooLarge",
+			description: adminBytes < LIMITS.maxSizeAttachmentsPerEmail
+				? `Attachments exceed the administrator's ${maxMb} MB outgoing limit`
+				: `Attachments exceed maxSizeAttachmentsPerEmail (${LIMITS.maxSizeAttachmentsPerEmail} bytes)`,
+		},
+	});
+	let remainingBytes = maxBytes;
+	type UploadSource = { object: NonNullable<Awaited<ReturnType<typeof openUpload>>>; content?: ArrayBuffer };
+	const uploadCache = new Map<string, UploadSource | null>();
 	for (const part of parts.attachments) {
-		const blob = part.blobId ? decodeBlobId(part.blobId) : null;
-		const upload = blob?.kind === "up" ? await openUpload(ctx, blob.id) : null;
-		if (!upload) {
-			if (structured && part.blobId !== undefined) missingBlobs.push(part.blobId);
+		const blobId = typeof part.blobId === "string" ? part.blobId : "";
+		const blob = blobId ? decodeBlobId(blobId) : null;
+		if (!blob || blob.kind !== "up") {
+			// Any form of draft attachment (flat or bodyStructure) reports every missing blob id, never drops one.
+			if (blobId) missingBlobs.push(blobId);
 			continue;
 		}
-		if (upload.size > remainingBytes) {
-			await upload.body?.cancel().catch(() => undefined);
-			return { error: { type: "tooLarge", description: `Attachments exceed the administrator's ${maxMb} MB outgoing limit` } };
+		let cached = uploadCache.get(blob.id);
+		if (cached === undefined) {
+			const object = await openUpload(ctx, blob.id);
+			cached = object ? { object } : null;
+			uploadCache.set(blob.id, cached);
 		}
-		const content = await upload.arrayBuffer();
-		remainingBytes -= content.byteLength;
+		if (!cached) {
+			missingBlobs.push(blobId);
+			continue;
+		}
+		const size = cached.content ? cached.content.byteLength : cached.object.size;
+		if (size > remainingBytes) {
+			if (!cached.content) await cached.object.body?.cancel().catch(() => undefined);
+			return tooLarge();
+		}
+		if (!cached.content) cached.content = await cached.object.arrayBuffer();
+		remainingBytes -= cached.content.byteLength;
+		claimedUploadIds.add(blob.id);
 		uploads.push({
-			filename: part.name ?? upload.customMetadata?.name ?? "attachment",
-			type: part.type ?? upload.httpMetadata?.contentType ?? "application/octet-stream",
-			content,
+			filename: part.name ?? cached.object.customMetadata?.name ?? "attachment",
+			type: part.type ?? cached.object.httpMetadata?.contentType ?? "application/octet-stream",
+			content: cached.content,
 			disposition: part.disposition === "inline" ? "inline" : "attachment",
 			contentId: part.cid ?? null,
 		});
 	}
-	if (missingBlobs.length) return { error: { type: "blobNotFound", notFound: missingBlobs } };
+	if (missingBlobs.length) return { error: { type: "blobNotFound", notFound: [...new Set(missingBlobs)] } };
 	const prepared = await ensureLabelsForKeywords(ctx, mailbox, labelKeywords);
 	if ("error" in prepared) return prepared;
 	const threadId = await resolveReplyDraftThread(ctx, draftRow.mailboxId, draftRow.inReplyTo, draftRow.references);
@@ -408,7 +451,148 @@ async function createDraft(ctx: JmapContext, value: Record<string, unknown>, wri
 		}
 	}
 	if (prepared.labels.length) await setMessageLabels(ctx.db, [id], { add: prepared.labels.map((label) => label.id), remove: [] });
+	// The draft owns the bytes now; release the uploads it claimed (imports leave theirs until their normal lifetime).
+	for (const uploadId of claimedUploadIds) {
+		try {
+			await deleteUpload(ctx, uploadId);
+		} catch (error) {
+			console.warn(`Failed to delete claimed JMAP upload ${uploadId}`, error);
+		}
+	}
 	return { id };
+}
+
+export type EmailUpdateEnvironment = {
+	accessible: Set<string>;
+	writable: Set<string>;
+	manageable: Set<string>;
+	mailboxById: Map<string, AccessibleMailbox>;
+	/** A successful submission may turn its own draft into the sent message. */
+	allowDraftSend?: boolean;
+};
+
+/** RFC 8621 §4.6: only keywords and mailboxIds can change on an Email; anything else is invalidProperties. */
+export function invalidEmailUpdateProperties(patch: Record<string, unknown>, id: string): string[] {
+	const invalid: string[] = [];
+	for (const key of Object.keys(patch)) {
+		// RFC 8620 §5.3 allows a server-set property back on an update when its value is unchanged.
+		if (key === "id" && patch.id === id) continue;
+		if (key === "keywords" || key.startsWith("keywords/") || key === "mailboxIds" || key.startsWith("mailboxIds/")) continue;
+		invalid.push(key);
+	}
+	return invalid;
+}
+
+/** `$junk` and `$notjunk` are spam-training triggers, like the web app's Spam and Not spam buttons. */
+function junkKeywordIntent(update: KeywordUpdate | null): "spam" | "ham" | null {
+	if (!update) return null;
+	if (update.whole) {
+		if (update.keywords.includes("$junk")) return "spam";
+		if (update.keywords.includes("$notjunk")) return "ham";
+		return null;
+	}
+	let intent: "spam" | "ham" | null = null;
+	for (const change of update.changes) {
+		if (change.keyword === "$junk") intent = change.on ? "spam" : "ham";
+		else if (change.keyword === "$notjunk" && change.on) intent = "ham";
+	}
+	return intent;
+}
+
+async function teachSpamFilter(ctx: JmapContext, row: MessageRow, mailboxId: string, classification: "spam" | "ham", manageable: Set<string>): Promise<void> {
+	if (row.direction !== "inbound") return;
+	const user = (ctx.auth.user ?? { id: ctx.auth.userId }) as SessionUser;
+	const access = {
+		permission: manageable.has(mailboxId) ? "full_access" : "send_on_behalf",
+		canRead: true,
+		canSendAs: false,
+		canSendOnBehalf: false,
+		canManage: manageable.has(mailboxId),
+		isOwner: false,
+	} as MailboxAccessLevel;
+	try {
+		await applySpamFeedback(ctx.env, user, row.id, classification, access);
+	} catch (error) {
+		// Teaching the filter must never undo the move itself.
+		console.error(`Failed to record spam feedback for ${row.id}`, error);
+	}
+}
+
+/** Apply one Email/set update patch to a loaded row. Used by Email/set and by the implicit Email/set after a submission. */
+export async function updateEmailRow(
+	ctx: JmapContext,
+	row: MessageRow,
+	patch: Record<string, unknown>,
+	env: EmailUpdateEnvironment,
+): Promise<{ mailboxIds?: Record<string, boolean> } | { error: JmapSetError }> {
+	const invalid = invalidEmailUpdateProperties(patch, row.id);
+	if (invalid.length) return { error: { type: "invalidProperties", properties: invalid } };
+	if (!row.mailboxId) return { error: { type: "notFound" } };
+	if (!env.writable.has(row.mailboxId)) return { error: { type: "forbidden" } };
+	const mailboxRequest = parseMailboxPatch(row, patch);
+	if (mailboxRequest && "error" in mailboxRequest) return mailboxRequest;
+	let move: { set: Partial<MessageRow> } | null = null;
+	if (mailboxRequest) {
+		const targetRef = decodeMailboxRef(mailboxRequest.targetId);
+		if (!targetRef || !env.accessible.has(targetRef.mailboxId)) {
+			return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown mailbox" } };
+		}
+		if (targetRef.mailboxId !== row.mailboxId) {
+			return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Messages cannot move between accounts' mailboxes" } };
+		}
+		if (targetRef.kind === "account") {
+			return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Choose a folder or system mailbox" } };
+		}
+		if (targetRef.kind === "folder" && !(await findFolder(ctx, row.mailboxId, targetRef.folderId))) {
+			return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown folder" } };
+		}
+		const ownDraft = (row.status === "draft" || row.status === "template") && row.userId === ctx.auth.userId;
+		if (!env.manageable.has(row.mailboxId) && !(env.allowDraftSend && ownDraft)) {
+			return { error: { type: "forbidden", description: "Moving mail needs full access to the mailbox" } };
+		}
+		const planned = planMailboxMove(row, targetRef, { allowDraftSend: env.allowDraftSend });
+		if ("error" in planned) return planned;
+		move = planned;
+	}
+	const keywordUpdate = parseKeywordUpdate(patch);
+	if (keywordUpdate && "error" in keywordUpdate) return keywordUpdate;
+	const junkIntent = junkKeywordIntent(keywordUpdate);
+	// Setting $junk/$notjunk moves the message like the Spam / Not spam buttons do.
+	if (junkIntent && !move && row.direction === "inbound") {
+		const targetRole = junkIntent === "spam" ? "junk" : row.status === "spam" ? "inbox" : null;
+		if (targetRole && !(targetRole === "junk" && row.status === "spam") && !(targetRole === "inbox" && row.status !== "spam")) {
+			if (!env.manageable.has(row.mailboxId)) return { error: { type: "forbidden", description: "Moving mail needs full access to the mailbox" } };
+			const planned = planMailboxMove(row, { kind: "role", mailboxId: row.mailboxId, role: targetRole }, { allowDraftSend: env.allowDraftSend });
+			if ("error" in planned) return planned;
+			move = planned;
+		}
+	}
+	let labelChange: LabelKeywordPlan | null = null;
+	if (keywordUpdate) {
+		const currentLabels = await labelsOfMessage(ctx, row.id, row.mailboxId);
+		const mailbox = env.mailboxById.get(row.mailboxId)!;
+		const planned = await planKeywordUpdate(ctx, row, keywordUpdate, mailbox, currentLabels);
+		if ("error" in planned) return planned;
+		labelChange = planned;
+	}
+	const newStatus = (move?.set.status as string | undefined) ?? row.status;
+	const training = row.direction === "inbound" && newStatus !== "trash"
+		? (row.status !== "spam" && newStatus === "spam") || junkIntent === "spam"
+			? "spam" as const
+			: row.status === "spam" && newStatus !== "spam" || junkIntent === "ham"
+				? "ham" as const
+				: null
+		: null;
+	if (training) await teachSpamFilter(ctx, row, row.mailboxId, training, env.manageable);
+	const set: Partial<MessageRow> = {};
+	if (labelChange?.read !== undefined) set.read = labelChange.read;
+	if (labelChange?.starred !== undefined) set.starred = labelChange.starred;
+	if (move) Object.assign(set, move.set);
+	if (Object.keys(set).length) await ctx.db.update(messages).set(set).where(eq(messages.id, row.id));
+	if (labelChange && (labelChange.addLabelIds.length || labelChange.removeLabelIds.length)) {
+		await setMessageLabels(ctx.db, [row.id], { add: labelChange.addLabelIds, remove: labelChange.removeLabelIds });
+	}
+	return mailboxRequest?.impliedActual ? { mailboxIds: { [mailboxRequest.targetId]: true } } : {};
 }
 
 export const emailSet: JmapMethodHandler = async (ctx, args) => {
@@ -453,6 +637,7 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 	const updates = Object.entries((args.update ?? {}) as Record<string, Record<string, unknown>>);
 	const rows = await loadMessages(ctx, updates.map(([id]) => id));
 	const byId = new Map(rows.map((row) => [row.id, row]));
+	const updateEnv: EmailUpdateEnvironment = { accessible, writable, manageable, mailboxById };
 	for (const [id, patch] of updates) {
 		if (!isArgumentObject(patch)) {
 			notUpdated[id] = { type: "invalidProperties" };
@@ -463,70 +648,9 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 			notUpdated[id] = { type: "notFound" };
 			continue;
 		}
-		if (!writable.has(row.mailboxId)) {
-			notUpdated[id] = { type: "forbidden" };
-			continue;
-		}
-		const mailboxRequest = parseMailboxPatch(row, patch);
-		if (mailboxRequest && "error" in mailboxRequest) {
-			notUpdated[id] = mailboxRequest.error;
-			continue;
-		}
-		let move: { set: Partial<MessageRow> } | null = null;
-		if (mailboxRequest) {
-			const targetRef = decodeMailboxRef(mailboxRequest.targetId);
-			if (!targetRef || !accessible.has(targetRef.mailboxId)) {
-				notUpdated[id] = { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown mailbox" };
-				continue;
-			}
-			if (targetRef.mailboxId !== row.mailboxId) {
-				notUpdated[id] = { type: "invalidProperties", properties: ["mailboxIds"], description: "Messages cannot move between accounts' mailboxes" };
-				continue;
-			}
-			if (targetRef.kind === "account") {
-				notUpdated[id] = { type: "invalidProperties", properties: ["mailboxIds"], description: "Choose a folder or system mailbox" };
-				continue;
-			}
-			if (targetRef.kind === "folder" && !(await findFolder(ctx, row.mailboxId, targetRef.folderId))) {
-				notUpdated[id] = { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown folder" };
-				continue;
-			}
-			if (!manageable.has(row.mailboxId)) {
-				notUpdated[id] = { type: "forbidden", description: "Moving mail needs full access to the mailbox" };
-				continue;
-			}
-			const planned = planMailboxMove(row, targetRef);
-			if ("error" in planned) {
-				notUpdated[id] = planned.error;
-				continue;
-			}
-			move = planned;
-		}
-		const keywordUpdate = parseKeywordUpdate(patch);
-		if (keywordUpdate && "error" in keywordUpdate) {
-			notUpdated[id] = keywordUpdate.error;
-			continue;
-		}
-		let labelChange: LabelKeywordPlan | null = null;
-		if (keywordUpdate) {
-			const currentLabels = await labelsOfMessage(ctx, id, row.mailboxId);
-			const mailbox = mailboxById.get(row.mailboxId)!;
-			const planned = await planKeywordUpdate(ctx, row, keywordUpdate, mailbox, currentLabels);
-			if ("error" in planned) {
-				notUpdated[id] = planned.error;
-				continue;
-			}
-			labelChange = planned;
-		}
-		const set: Partial<MessageRow> = {};
-		if (labelChange?.read !== undefined) set.read = labelChange.read;
-		if (labelChange?.starred !== undefined) set.starred = labelChange.starred;
-		if (move) Object.assign(set, move.set);
-		if (Object.keys(set).length) await ctx.db.update(messages).set(set).where(eq(messages.id, id));
-		if (labelChange && (labelChange.addLabelIds.length || labelChange.removeLabelIds.length)) {
-			await setMessageLabels(ctx.db, [id], { add: labelChange.addLabelIds, remove: labelChange.removeLabelIds });
-		}
-		updated[id] = mailboxRequest?.impliedActual ? { mailboxIds: { [mailboxRequest.targetId]: true } } : null;
+		const result = await updateEmailRow(ctx, row, patch, updateEnv);
+		if ("error" in result) notUpdated[id] = result.error;
+		else updated[id] = result.mailboxIds ? { mailboxIds: result.mailboxIds } : null;
 	}
 
 	// JMAP destroy is permanent; Mailflare keeps a trash, so destroy moves there
@@ -576,14 +700,16 @@ async function importEmail(
 	const ref = target.ref;
 	if (ref.kind === "account") return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Choose a folder or system mailbox" } };
 	const mailbox = mailboxById.get(target.mailboxId)!;
+	const isDraft = ref.kind === "role" && ref.role === "drafts";
+	if (!isDraft && mailbox.permission !== "full_access") {
+		return { error: { type: "forbidden", description: "Importing into this mailbox needs full access" } };
+	}
 	if (ref.kind === "folder" && !(await findFolder(ctx, mailbox.id, ref.folderId))) {
 		return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown folder" } };
 	}
 	const keywords = parseKeywordInput(value.keywords);
 	if ("error" in keywords) return { error: keywords.error };
 	const { system, labels: labelKeywords } = splitKeywords(keywords.keywords);
-
-	const isDraft = ref.kind === "role" && ref.role === "drafts";
 	let status: string;
 	let direction: "inbound" | "outbound";
 	let folderId: string | null = null;
@@ -638,6 +764,13 @@ async function importEmail(
 		return { error: { type: "invalidEmail", description: error instanceof Error ? error.message : "The blob is not a MIME message" } };
 	}
 	if (!parsed.fromAddr) return { error: { type: "invalidEmail", description: "The message has no From header" } };
+	if (parsed.attachments.length > MAX_ATTACHMENT_COUNT) {
+		return { error: { type: "tooLarge", description: `A message can include at most ${MAX_ATTACHMENT_COUNT} attachments` } };
+	}
+	const attachmentBytes = parsed.attachments.reduce((total, attachment) => total + (attachment.content?.byteLength ?? attachment.size ?? 0), 0);
+	if (attachmentBytes > LIMITS.maxSizeAttachmentsPerEmail) {
+		return { error: { type: "tooLarge", description: `Attachments exceed maxSizeAttachmentsPerEmail (${LIMITS.maxSizeAttachmentsPerEmail} bytes)` } };
+	}
 
 	let fromAddr = parsed.fromAddr;
 	if (isDraft) {
@@ -696,14 +829,7 @@ async function importEmail(
 		}
 		return { error: { type: "tooLarge", description: error instanceof Error ? error.message : "Attachments rejected" } };
 	}
-	// The bytes belong to the message now, so release the upload.
-	try {
-		await deleteUpload(ctx, blob.id);
-	} catch (error) {
-		// The import is already complete. Failing it here would make a client retry
-		// and create a duplicate merely because temporary cleanup failed.
-		console.warn(`Failed to delete claimed JMAP upload ${blob.id}`, error);
-	}
+	// RFC 8621 §4.8: the upload stays readable until its normal lifetime; one upload may feed several imports.
 	return { id };
 }
 

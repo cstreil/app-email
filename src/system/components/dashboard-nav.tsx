@@ -1,12 +1,9 @@
 "use client";
 
-import type { FormEvent } from "react";
-import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
-import { folderColorKeys } from "@mailflare/plugin-sdk/host/lib/folders/color-keys";
-import type { TranslationKey } from "@mailflare/plugin-sdk/host/lib/i18n/types";
-import { useEffect, useState, useSyncExternalStore } from "react";
-import { usePathname, useRouter } from "next/navigation";
+import type { MouseEvent } from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
+import { useState, useSyncExternalStore } from "react";
 import clsx from "clsx";
 import {
   Archive,
@@ -15,12 +12,9 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
-  Edit02,
   Edit04,
   FileText,
   Inbox,
-  Palette,
-  Plus,
   Send,
   ShieldAlert,
   Star,
@@ -29,50 +23,24 @@ import {
   X,
 } from "@mailflare/plugin-sdk/host/components/icons";
 import { useBranding } from "@mailflare/plugin-sdk/host/components/branding-provider";
-import {
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
-  alertDialog,
-  confirmDestructive,
-} from "@mailflare/plugin-sdk/host/design-system";
+import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
 import { useSelectedMailbox } from "@mailflare/plugin-sdk/host/components/mailbox-provider";
-import { Button } from "@mailflare/plugin-sdk/host/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@mailflare/plugin-sdk/host/components/ui/dialog";
-import { Input } from "@mailflare/plugin-sdk/host/components/ui/input";
-import { Label } from "@mailflare/plugin-sdk/host/components/ui/label";
 import { useMessageCounts } from "@mailflare/plugin-sdk/host/hooks/use-message-counts";
-import { hasActivePromotions } from "@mailflare/plugin-sdk/host/lib/promotions/ui-utils";
-import { AUTH_SESSION_CHANGED_EVENT, authFetch } from "@mailflare/plugin-sdk/host/lib/auth/client";
-import { getMailboxFolders, invalidateFolderCache } from "@mailflare/plugin-sdk/host/lib/folders/client";
-import {
-  DEFAULT_FOLDER_COLOR,
-  FOLDER_COLOR_OPTIONS,
-} from "@mailflare/plugin-sdk/host/lib/folders/colors";
-import type { FolderColor } from "@mailflare/plugin-sdk/host/lib/folders/types";
+ import { hasActivePromotions } from "@mailflare/plugin-sdk/host/lib/promotions/ui-utils";
+ import { canManageMailbox } from "@mailflare/plugin-sdk/host/lib/mailboxes/permissions";
 import { NavItem } from "@mailflare/plugin-sdk/host/components/components-nav";
 import type { NavLink } from "@mailflare/plugin-sdk/host/components/components-nav-types";
-import type { CustomFolder } from "./dashboard-nav-types";
-import {
-  dropMessagesOnLabel,
-  getFolderNavCount,
-  moveMessagesToSystemFolder,
-} from "./dashboard-nav-utils";
-import { NavSectionHeader, useSectionOpen } from "@mailflare/plugin-sdk/host/components/nav-section-header";
+import type { TranslationKey } from "@mailflare/plugin-sdk/host/lib/i18n/types";
 import { ReorderableList } from "./reorderable-list";
 import { readStorage, writeStorage } from "@mailflare/plugin-sdk/host/components/reorderable-list-utils";
 import { SidebarFooter } from "@mailflare/plugin-sdk/host/components/sidebar-footer";
 import { useSidebar } from "@mailflare/plugin-sdk/host/components/sidebar-state";
 import { PluginSlot } from "@mailflare/plugin-sdk/host/plugins/plugin-slot";
+ import { FolderTree } from "./folders/folder-tree";
+ import { LabelsList } from "./labels/labels-list";
+ import { useMailboxFolders, useMailboxLabels } from "./messages/use-mailbox-folders";
+ import { useMailDrag } from "./messages/mail-drag";
+ import { moveMessagesToSystemFolder } from "./dashboard-nav-utils";
 
 const links = [
   { href: "/compose", labelKey: "navigation.compose", icon: Edit04, primary: true },
@@ -94,12 +62,10 @@ const links = [
   { href: "/subscriptions", labelKey: "navigation.subscriptions", icon: BellOff },
 ] satisfies (Omit<NavLink, "label"> & { labelKey: TranslationKey })[];
 
-
 // Drafts, Archived, Spam, Trash and Subscriptions start tucked under "More...".
 const MORE_LINK_HREFS = ["/drafts", "/archived", "/spam", "/trash", "/subscriptions"];
-const MAX_VISIBLE_FOLDERS = 4;
+const DROP_TARGET_HREFS: Record<string, true> = { "/inbox": true, "/archived": true, "/spam": true, "/trash": true };
 const MORE_OPEN_KEY = "mailflare:nav:more-open";
-const FOLDERS_OPEN_KEY = "mailflare:nav:folders-open";
 
 const subscribeNothing = () => () => {};
 const hydratedOnClient = () => true;
@@ -124,369 +90,107 @@ function NavToggle({ expanded, onClick, collapsedLabel, expandedLabel }: { expan
 export function DashboardNav({ className }: { className?: string }) {
   const { t } = useLanguage();
   const branding = useBranding();
-  const { minimal, toggle } = useSidebar();
+  const { toggle, userId } = useSidebar();
   const pathname = usePathname();
-  const router = useRouter();
   // Storage is read after hydration so the server and first client render agree.
   const hydrated = useSyncExternalStore(subscribeNothing, hydratedOnClient, hydratedOnServer);
   const [moreOpenChoice, setMoreOpen] = useState<boolean | null>(null);
-  const [foldersOpenChoice, setFoldersOpen] = useState<boolean | null>(null);
   const moreOpen = moreOpenChoice ?? (hydrated && readStorage(MORE_OPEN_KEY, false));
-  const foldersOpen = foldersOpenChoice ?? (hydrated && readStorage(FOLDERS_OPEN_KEY, false));
-  const [foldersSectionOpen, toggleFoldersSection] = useSectionOpen("mailflare:nav:folders-section-open");
   const { selectedMailbox, isLoading } = useSelectedMailbox();
   const { counts } = useMessageCounts(selectedMailbox?.id, !isLoading);
-  const [folders, setFolders] = useState<CustomFolder[]>([]);
-  const [foldersMailboxId, setFoldersMailboxId] = useState(selectedMailbox?.id);
-  if (foldersMailboxId !== selectedMailbox?.id) {
-    setFoldersMailboxId(selectedMailbox?.id);
-    if (!selectedMailbox?.id) setFolders([]);
-  }
-  const [newFolderName, setNewFolderName] = useState("");
-  const [newFolderColor, setNewFolderColor] =
-    useState<FolderColor>(DEFAULT_FOLDER_COLOR);
-  const [addingFolder, setAddingFolder] = useState(false);
-  const [folderDialogOpen, setFolderDialogOpen] = useState(false);
-  const [folderError, setFolderError] = useState<string | null>(null);
-  const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
+  const folders = useMailboxFolders(selectedMailbox?.id);
+  const labels = useMailboxLabels(selectedMailbox?.id);
+  const drag = useMailDrag();
+  const messageDrag = drag?.kind === "messages";
+  const canManage = canManageMailbox(selectedMailbox?.permission);
   const promotionsOn = hasActivePromotions(counts.promotionModes);
-  const linksWithCounts: NavLink[] = links.filter((link) => (link.href !== "/scheduled" || counts.folders.scheduled.total > 0) && (link.href !== "/promotions" || promotionsOn) && (link.href !== "/subscriptions" || promotionsOn)).map(({ labelKey, ...rest }): NavLink => {
-    const link = { ...rest, label: t(labelKey) };
-    if (link.href === "/inbox") {
-      return { ...link, count: getFolderNavCount("inbox", counts.folders) };
-    }
-    if (link.href === "/promotions") {
-      return { ...link, count: getFolderNavCount("promotions", counts.folders) };
-    }
-    if (link.href === "/snoozed") {
-      return { ...link, count: getFolderNavCount("snoozed", counts.folders) };
-    }
-    if (link.href === "/sent") {
-      return { ...link, count: getFolderNavCount("sent", counts.folders) };
-    }
-    if (link.href === "/scheduled") {
-      return { ...link, count: counts.folders.scheduled.total };
-    }
-    if (link.href === "/drafts") {
-      return { ...link, count: getFolderNavCount("drafts", counts.folders) };
-    }
-    if (link.href === "/archived") {
-      return {
-        ...link,
-        count: getFolderNavCount("archived", counts.folders),
-        onMessageDrop: (messageIds: string[]) =>
-          void moveMessagesToSystemFolder(messageIds, "archive"),
-      };
-    }
-    if (link.href === "/spam") {
-      return {
-        ...link,
-        count: getFolderNavCount("spam", counts.folders),
-        onMessageDrop: (messageIds: string[]) =>
-          void moveMessagesToSystemFolder(messageIds, "spam"),
-      };
-    }
-    if (link.href === "/trash") {
-      return {
-        ...link,
-        onMessageDrop: (messageIds: string[]) =>
-          void moveMessagesToSystemFolder(messageIds, "trash"),
-      };
-    }
-    return link;
-  });
-
-  useEffect(() => {
-    const reset = () => setFolders([]);
-    window.addEventListener(AUTH_SESSION_CHANGED_EVENT, reset);
-    return () => window.removeEventListener(AUTH_SESSION_CHANGED_EVENT, reset);
-  }, []);
 
   function toggleMore() {
     writeStorage(MORE_OPEN_KEY, !moreOpen);
     setMoreOpen(!moreOpen);
   }
 
-  function toggleFolders() {
-    writeStorage(FOLDERS_OPEN_KEY, !foldersOpen);
-    setFoldersOpen(!foldersOpen);
-  }
-
   const isActiveHref = (href: string) => pathname === href || pathname.startsWith(`${href}/`);
+  const linksWithCounts: NavLink[] = links
+    .filter((link) => (link.href !== "/scheduled" || counts.folders.scheduled.total > 0) && (link.href !== "/promotions" || promotionsOn) && (link.href !== "/subscriptions" || promotionsOn))
+    .map(({ labelKey, ...rest }): NavLink => {
+      const label = t(labelKey);
+      const link: NavLink = {
+        ...rest,
+        label,
+        dragActive: !!drag,
+        dropAllowed: canManage && messageDrag && !!DROP_TARGET_HREFS[rest.href ?? ""],
+        dropHint: messageDrag ? t("folders.dropMove", { name: label }) : undefined,
+      };
+      if (link.href === "/inbox") {
+        return {
+          ...link,
+          count: counts.folders.inbox.unread,
+          ...(canManage ? { onMessageDrop: (messageIds: string[]) => void moveMessagesToSystemFolder(messageIds, "inbox") } : {}),
+        };
+      }
+      if (link.href === "/promotions") return { ...link, count: counts.folders.promotions.unread };
+      if (link.href === "/snoozed") return { ...link, count: counts.folders.snoozed.unread };
+      if (link.href === "/sent") return { ...link, count: counts.folders.sent.unread };
+      if (link.href === "/scheduled") return { ...link, count: counts.folders.scheduled.total };
+      if (link.href === "/drafts") return { ...link, count: counts.folders.drafts.unread };
+      if (link.href === "/archived") {
+        return {
+          ...link,
+          count: counts.folders.archived.unread,
+          ...(canManage ? { onMessageDrop: (messageIds: string[]) => void moveMessagesToSystemFolder(messageIds, "archive") } : {}),
+        };
+      }
+      if (link.href === "/spam") {
+        return {
+          ...link,
+          count: counts.folders.spam.unread,
+          ...(canManage ? { onMessageDrop: (messageIds: string[]) => void moveMessagesToSystemFolder(messageIds, "spam") } : {}),
+        };
+      }
+      if (link.href === "/trash") {
+        return {
+          ...link,
+          ...(canManage ? { onMessageDrop: (messageIds: string[]) => void moveMessagesToSystemFolder(messageIds, "trash") } : {}),
+        };
+      }
+      return link;
+    });
+
   const composeLink = linksWithCounts.find((link) => link.href === "/compose");
   const mainLinks = linksWithCounts.filter((link) => link.href !== "/compose" && !MORE_LINK_HREFS.includes(link.href!));
   const moreLinks = linksWithCounts.filter((link) => MORE_LINK_HREFS.includes(link.href!));
-  // The icon rail has no room for text toggles. When collapsed, the page you are on stays listed on its own.
-  const showAllMoreLinks = minimal || moreOpen;
-  const foldersOverflow = !minimal && folders.length > MAX_VISIBLE_FOLDERS;
-
-  useEffect(() => {
-    if (!selectedMailbox?.id) return;
-
-    let cancelled = false;
-    const load = () => {
-      getMailboxFolders<{ folders?: CustomFolder[] }>(selectedMailbox.id)
-        .then((data) => {
-          if (!cancelled) setFolders(data.folders ?? []);
-        })
-        .catch(() => {
-          if (!cancelled) setFolders([]);
-        });
-    };
-    load();
-    window.addEventListener("mailflare:folders-changed", load);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("mailflare:folders-changed", load);
-    };
-  }, [selectedMailbox?.id]);
-
-  function openFolderDialog(folder?: CustomFolder) {
-    setEditingFolderId(folder?.id ?? null);
-    setNewFolderName(folder?.name ?? "");
-    setNewFolderColor(FOLDER_COLOR_OPTIONS.find((option) => option.value === folder?.color)?.value ?? DEFAULT_FOLDER_COLOR);
-    setFolderError(null);
-    setFolderDialogOpen(true);
-  }
-
-  async function saveFolder(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!selectedMailbox?.id || !newFolderName.trim()) return;
-
-    setAddingFolder(true);
-    setFolderError(null);
-    try {
-      const response = await authFetch("/api/folders", {
-        method: editingFolderId ? "PATCH" : "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: editingFolderId ?? undefined,
-          mailboxId: selectedMailbox.id,
-          name: newFolderName,
-          color: newFolderColor,
-        }),
-      });
-      if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as { error?: unknown } | null;
-        setFolderError(typeof body?.error === "string" ? body.error : t(editingFolderId ? "navigation.updateFolderFailed" : "navigation.createFolderFailed"));
-        return;
-      }
-      const folder = (await response.json()) as CustomFolder;
-      invalidateFolderCache();
-      setFolders((items) =>
-        [...items.filter((item) => item.id !== folder.id), folder].sort((a, b) => a.name.localeCompare(b.name)),
-      );
-      window.dispatchEvent(new Event("mailflare:folders-changed"));
-      setNewFolderName("");
-      setNewFolderColor(DEFAULT_FOLDER_COLOR);
-      setFolderDialogOpen(false);
-    } catch {
-      setFolderError(t("auth.serverUnreachable"));
-    } finally {
-      setAddingFolder(false);
-    }
-  }
-
-  async function changeFolderColor(folder: CustomFolder, color: FolderColor) {
-    if (!selectedMailbox?.id || folder.color === color) return;
-    try {
-      const response = await authFetch("/api/folders", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: folder.id, mailboxId: selectedMailbox.id, name: folder.name, color }),
-      });
-      if (!response.ok) {
-        await alertDialog(t("navigation.updateFolderFailed"));
-        return;
-      }
-      invalidateFolderCache();
-      setFolders((items) => items.map((item) => (item.id === folder.id ? { ...item, color } : item)));
-      window.dispatchEvent(new Event("mailflare:folders-changed"));
-    } catch {
-      await alertDialog(t("auth.serverUnreachable"));
-    }
-  }
-
-  async function deleteFolder(folder: CustomFolder) {
-    if (!(await confirmDestructive(t("navigation.deleteFolderConfirm", { name: folder.name })))) return;
-    try {
-      const response = await authFetch(`/api/folders?id=${encodeURIComponent(folder.id)}`, { method: "DELETE" });
-      if (!response.ok) {
-        await alertDialog(t("navigation.deleteFolderFailed"));
-        return;
-      }
-      invalidateFolderCache();
-      setFolders((items) => items.filter((item) => item.id !== folder.id));
-      window.dispatchEvent(new Event("mailflare:folders-changed"));
-      if (isActiveHref(`/labels/${folder.id}`)) router.push("/inbox");
-    } catch {
-      await alertDialog(t("auth.serverUnreachable"));
-    }
-  }
-
-  function folderMenu(folder: CustomFolder) {
-    return (
-      <>
-        <DropdownMenuSub>
-          <DropdownMenuSubTrigger icon={<Palette size={16} />}>{t("navigation.color")}</DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="grid min-w-0 grid-cols-4 gap-1 p-3">
-            {FOLDER_COLOR_OPTIONS.map((option) => (
-              <DropdownMenuItem
-                key={option.value}
-                inset={false}
-                aria-label={t(folderColorKeys[option.value])}
-                aria-current={folder.color === option.value || undefined}
-                title={t(folderColorKeys[option.value])}
-                className="flex h-7 w-7 items-center justify-center rounded-full p-0"
-                onSelect={() => void changeFolderColor(folder, option.value)}
-              >
-                <span
-                  aria-hidden="true"
-                  className={`h-5 w-5 rounded-full ${folder.color === option.value ? "ring-2 ring-line-strong ring-offset-2" : ""}`}
-                  style={{ backgroundColor: option.value }}
-                />
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuSubContent>
-        </DropdownMenuSub>
-        <DropdownMenuItem icon={<Edit02 size={16} />} onSelect={() => openFolderDialog(folder)}>{t("common.edit")}</DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem destructive icon={<Trash2 size={16} />} onSelect={() => void deleteFolder(folder)}>{t("common.delete")}</DropdownMenuItem>
-      </>
-    );
-  }
+  const showAllMoreLinks = moreOpen;
 
   const normalMenu = (
     <>
       <ReorderableList
         storageKey="mailflare:nav:layout"
-        enabled={!minimal}
         lists={[
           { id: "main", items: mainLinks.map((link) => ({ id: link.href!, node: <NavItem link={link} /> })) },
           {
             id: "more",
-            before: minimal ? undefined : <NavToggle expanded={moreOpen} onClick={toggleMore} />,
+            before: <NavToggle expanded={moreOpen} onClick={toggleMore} />,
             visibleIds: (ordered) => showAllMoreLinks ? ordered : ordered.filter((id) => isActiveHref(id)),
             items: moreLinks.map((link) => ({ id: link.href!, node: <NavItem link={link} /> })),
           },
         ]}
       />
-      {minimal && <hr className="mx-6 my-2 border-neutral-200/70" />}
-      {!minimal && (
-        <NavSectionHeader label={t("navigation.folders")} open={foldersSectionOpen} onToggle={toggleFoldersSection}>
-          {selectedMailbox && (
-            <Dialog open={folderDialogOpen} onOpenChange={(open) => { if (open) openFolderDialog(); else { setFolderDialogOpen(false); setFolderError(null); } }}>
-              <DialogTrigger asChild>
-                <button
-                  type="button"
-                  className="flex h-7 w-7 items-center justify-center rounded-lg text-neutral-500 hover:bg-blue-50 hover:text-blue-700"
-                  aria-label={t("navigation.createFolder")}
-                >
-                  <Plus className="h-4 w-4" />
-                </button>
-              </DialogTrigger>
-              <DialogContent>
-                <DialogHeader>
-                  <DialogTitle>{t(editingFolderId ? "navigation.editFolder" : "navigation.createFolder")}</DialogTitle>
-                  <DialogDescription>
-                    {t(editingFolderId ? "navigation.editFolderDescription" : "navigation.folderDescription")}
-                  </DialogDescription>
-                </DialogHeader>
-                <form onSubmit={saveFolder} className="space-y-4">
-                  <div className="space-y-2">
-                    <Label htmlFor="folderName">{t("navigation.folderName")}</Label>
-                    <Input
-                      id="folderName"
-                      value={newFolderName}
-                      onChange={(event) => setNewFolderName(event.target.value)}
-                      placeholder={t("navigation.folderExample")}
-                      autoFocus
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <Label>{t("navigation.color")}</Label>
-                    <div
-                      className="flex flex-wrap gap-2"
-                      role="radiogroup"
-                      aria-label={t("navigation.folderColor")}
-                    >
-                      {FOLDER_COLOR_OPTIONS.map((option) => (
-                        <button
-                          key={option.value}
-                          type="button"
-                          role="radio"
-                          aria-checked={newFolderColor === option.value}
-                          aria-label={t(folderColorKeys[option.value])}
-                          title={t(folderColorKeys[option.value])}
-                          onClick={() => setNewFolderColor(option.value)}
-                          className={`h-8 w-8 rounded-full border-2 transition-transform hover:scale-110 ${
-                            newFolderColor === option.value
-                              ? "border-neutral-900 ring-2 ring-neutral-300 ring-offset-2"
-                              : "border-transparent"
-                          }`}
-                          style={{ backgroundColor: option.value }}
-                        />
-                      ))}
-                    </div>
-                  </div>
-                  {folderError && <p role="alert" className="text-sm text-red-600">{folderError}</p>}
-                  <Button
-                    type="submit"
-                    disabled={addingFolder || !newFolderName.trim()}
-                  >
-                    {editingFolderId
-                      ? t(addingFolder ? "common.saving" : "common.save")
-                      : t(addingFolder ? "navigation.creating" : "navigation.createFolder")}
-                  </Button>
-                </form>
-              </DialogContent>
-            </Dialog>
-          )}
-        </NavSectionHeader>
+      {selectedMailbox && (
+        <>
+          <FolderTree
+            mailboxId={selectedMailbox.id}
+            folders={folders}
+            counts={counts}
+            userId={userId}
+          />
+          <LabelsList
+            mailboxId={selectedMailbox.id}
+            labels={labels}
+            counts={counts}
+          />
+        </>
       )}
-      
-      {!minimal && foldersSectionOpen && folders.length === 0 && (
-        <div className="px-2.5 py-1.5 text-xs text-fg-secondary">
-          {t("navigation.noFolders")}
-        </div>
-      )}
-      {(minimal || foldersSectionOpen) && <ReorderableList
-        storageKey="mailflare:nav:layout:folders"
-        enabled={!minimal}
-        lists={[{
-          id: "folders",
-          visibleIds: (ordered) => {
-            if (!foldersOverflow || foldersOpen) return ordered;
-            const first = ordered.slice(0, MAX_VISIBLE_FOLDERS);
-            const active = ordered.slice(MAX_VISIBLE_FOLDERS).find((id) => isActiveHref(`/labels/${id}`));
-            return active ? [...first, active] : first;
-          },
-          items: folders.map((folder) => ({
-            id: folder.id,
-            node: (
-              <NavItem
-                wrap
-                boldActive={false}
-                onEdit={() => openFolderDialog(folder)}
-                editLabel={t("navigation.editFolder")}
-                menu={folderMenu(folder)}
-                menuLabel={t("navigation.folderOptions")}
-                link={{
-                  href: `/labels/${folder.id}`,
-                  label: folder.name,
-                  preloadMessages: true,
-                  dotColor: folder.color,
-                  count: counts.customFolders[folder.id]?.unread,
-                  onMessageDrop: (messageIds: string[]) => {
-                    void dropMessagesOnLabel(messageIds, folder.id, pathname).catch(() => {});
-                  },
-                }}
-              />
-            ),
-          })),
-        }]}
-      />}
-      {foldersSectionOpen && foldersOverflow && <NavToggle expanded={foldersOpen} onClick={toggleFolders} />}
     </>
   );
 
@@ -506,9 +210,10 @@ export function DashboardNav({ className }: { className?: string }) {
           <X size={20} />
         </button>
       </div>
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain px-3 pb-3 pt-2 [scrollbar-gutter:stable]">
+      <div className="shrink-0 overflow-y-auto px-3 pt-2 [scrollbar-gutter:stable]">
         {composeLink && <NavItem link={composeLink} />}
-        {minimal && <hr className="mx-3 my-2 border-line" />}
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain px-3 pb-3 pt-2 [scrollbar-gutter:stable]">
         <PluginSlot name="mail.navigation" fallback={normalMenu} normal={normalMenu} />
       </div>
       <div className="shrink-0 pb-3">

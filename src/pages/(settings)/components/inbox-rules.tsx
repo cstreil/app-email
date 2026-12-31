@@ -10,6 +10,8 @@ import { Folder, Forward, Pencil, Plus, ShieldAlert, Trash2 } from "@mailflare/p
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
 import { useSelectedMailbox } from "@mailflare/plugin-sdk/host/components/mailbox-provider";
 import { Button } from "@mailflare/plugin-sdk/host/components/ui/button";
+import { Badge } from "@mailflare/plugin-sdk/host/components/ui/badge";
+import { folderPathText } from "@mailflare/plugin-sdk/host/lib/folders/tree";
 import { Card, CardContent, CardHeader, CardTitle } from "@mailflare/plugin-sdk/host/components/ui/card";
 import {
   Dialog,
@@ -33,7 +35,9 @@ import {
   deleteInboxRule,
   fetchInboxRules,
   fetchRuleFolders,
+  fetchRuleLabels,
   getInboxRuleDestination,
+  getInboxRuleLabelIds,
   getRuleFieldLabel,
   getRuleOperatorLabel,
   updateInboxRule,
@@ -54,6 +58,7 @@ export function useInboxRules() {
   );
   const [matchValue, setMatchValue] = useState("");
   const [destination, setDestination] = useState("");
+  const [labelIds, setLabelIds] = useState<string[]>([]);
   const [forwardTo, setForwardTo] = useState("");
   const [keepCopy, setKeepCopy] = useState(false);
   const [confirmingForward, setConfirmingForward] = useState(false);
@@ -66,6 +71,11 @@ export function useInboxRules() {
     queryKey: ["folders", mailboxId],
     enabled: !!mailboxId,
     queryFn: () => fetchRuleFolders(mailboxId),
+  });
+  const labels = useQuery({
+    queryKey: ["labels", mailboxId],
+    enabled: !!mailboxId,
+    queryFn: () => fetchRuleLabels(mailboxId),
   });
   const rules = useQuery({
     queryKey: ["routing-rules", mailboxId],
@@ -81,6 +91,7 @@ export function useInboxRules() {
         matchOperator,
         matchValue,
         destination,
+        ...(destination && !destination.startsWith("folder:") ? { labelIds: [] } : { labelIds }),
         ...(isForward ? { forwardTo: forwardTo.trim(), keepCopy: keepCopy || isMailType } : {}),
         priority: editingRule?.priority ?? 10,
         ...(stepUpToken ? { stepUpToken } : {}),
@@ -106,19 +117,27 @@ export function useInboxRules() {
       queryClient.invalidateQueries({ queryKey: ["routing-rules", mailboxId] }),
   });
 
-  const folderMap = new Map(
-    (folders.data?.folders ?? []).map((folder) => [folder.id, folder.name]),
-  );
+  const folderRows = folders.data?.folders ?? [];
+  const labelRows = labels.data?.labels ?? [];
+  const folderMap = new Map(folderRows.map((folder) => [folder.id, folderPathText(folderRows, folder.id, " / ") || folder.name]));
+  const labelMap = new Map(labelRows.map((label) => [label.id, label.name]));
 
   function getRuleDestinationLabel(
-    rule: Pick<InboxRule, "action" | "folderId" | "forwardTo" | "keepCopy">,
+    rule: Pick<InboxRule, "action" | "folderId" | "labelIds" | "forwardTo" | "keepCopy" | "enabled">,
   ) {
     if (rule.action === "forward") {
       return t(rule.keepCopy ? "rules.forwardCopyTo" : "rules.forwardTo", { to: rule.forwardTo ?? "—" });
     }
     if (rule.action === "spam") return t("navigation.spam");
     if (rule.action === "trash") return t("navigation.trash");
-    return folderMap.get(rule.folderId ?? "") ?? t("rules.unknownFolder");
+    const parts: string[] = [];
+    if (rule.folderId) parts.push(folderMap.get(rule.folderId) ?? t("rules.unknownFolder"));
+    for (const id of getInboxRuleLabelIds(rule)) {
+      const name = labelMap.get(id);
+      if (name) parts.push(name);
+    }
+    if (parts.length === 0) return t("rules.unknownFolder");
+    return parts.join(" · ");
   }
 
   function openCreateDialog() {
@@ -127,6 +146,7 @@ export function useInboxRules() {
     setMatchOperator("contains");
     setMatchValue("");
     setDestination("");
+    setLabelIds([]);
     setForwardTo("");
     setKeepCopy(false);
     save.reset();
@@ -139,6 +159,7 @@ export function useInboxRules() {
     setMatchOperator(rule.matchOperator);
     setMatchValue(rule.matchValue || rule.pattern);
     setDestination(getInboxRuleDestination(rule));
+    setLabelIds(getInboxRuleLabelIds(rule));
     setForwardTo(rule.forwardTo ?? "");
     setKeepCopy(rule.keepCopy);
     save.reset();
@@ -241,14 +262,42 @@ export function useInboxRules() {
                   )}
                   <option value="spam">{t("navigation.spam")}</option>
                   <option value="trash">{t("navigation.trash")}</option>
-                  {(folders.data?.folders ?? []).map((folder) => (
+                  {[...folderRows]
+                    .sort((a, b) => (folderMap.get(a.id) ?? a.name).localeCompare(folderMap.get(b.id) ?? b.name))
+                    .map((folder) => (
                     <option key={folder.id} value={`folder:${folder.id}`}>
-                      {folder.name}
+                      {folderMap.get(folder.id) ?? folder.name}
                     </option>
                   ))}
                 </RoutingRuleSelect>
               </div>
             </div>
+            {(!destination || destination.startsWith("folder:")) && (
+              <div className="grid min-w-0 gap-2">
+                <Label>{t("search.labels")}</Label>
+                {labelRows.length > 0 ? (
+                  <div role="group" aria-label={t("search.labels")} className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto rounded-field border border-line p-2">
+                    {labelRows.map((label) => {
+                      const checked = labelIds.includes(label.id);
+                      const id = `rule-label-${label.id}`;
+                      return (
+                        <label key={label.id} htmlFor={id} className={`flex cursor-pointer items-center gap-2 rounded-control px-2 py-1 text-sm text-fg transition-colors ${checked ? "bg-accent-selected" : "hover:bg-surface-muted"}`}>
+                          <Checkbox
+                            id={id}
+                            checked={checked}
+                            onChange={(event) => setLabelIds((current) => event.target.checked ? [...new Set([...current, label.id])] : current.filter((item) => item !== label.id))}
+                          />
+                          <span aria-hidden="true" className="size-2 shrink-0 rounded-full" style={{ backgroundColor: label.color }} />
+                          <span className="max-w-40 truncate">{label.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-xs text-fg-muted">{t("navigation.noLabels")}</p>
+                )}
+              </div>
+            )}
             {isForward && (
               <div className="grid gap-3">
                 <div className="grid min-w-0 gap-2">
@@ -288,7 +337,7 @@ export function useInboxRules() {
                 type="submit"
                 disabled={
                   !mailboxId ||
-                  !destination ||
+                  (!destination && labelIds.length === 0) ||
                   (isForward && !forwardTo.trim()) ||
                   !matchValue.trim() ||
                   save.isPending
@@ -371,7 +420,8 @@ export function InboxRules() {
                     <td className="text-fg-muted">
                       <span className="flex items-center gap-2">
                         <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                        {getRuleDestinationLabel(rule)}
+                        <span>{getRuleDestinationLabel(rule)}</span>
+                        {rule.enabled === false && <Badge variant="secondary">{t("routing.disabled")}</Badge>}
                       </span>
                     </td>
                     <td className="whitespace-nowrap text-right">

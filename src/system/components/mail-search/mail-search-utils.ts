@@ -26,12 +26,21 @@ const FOLDER_TITLES: Record<string, string> = {
 /** The folder, label and address prefix of a mail route; shared by the header and the search panel. */
 export function mailRouteScope(pathname: string): MailRouteScope {
 	const [, first = "inbox", second = ""] = pathname.split("/");
-	if (first === "labels" || first === "folders") {
+	if (first === "labels") {
+		return {
+			folder: "inbox",
+			titleKey: "navigation.labels",
+			hrefPrefix: `/labels/${second}`,
+			labelId: second,
+			anyFolder: true,
+		};
+	}
+	if (first === "folders") {
 		return {
 			folder: "inbox",
 			titleKey: "navigation.folders",
-			hrefPrefix: `/labels/${second}`,
-			labelId: second,
+			hrefPrefix: `/folders/${second}`,
+			folderId: second,
 			anyFolder: true,
 		};
 	}

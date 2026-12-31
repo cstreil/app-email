@@ -41,7 +41,8 @@ import { DashboardNav } from "../../system/components/dashboard-nav";
 import { MailSearchInput } from "../../system/components/mail-search/mail-search-input";
 import { SearchMark } from "../../system/components/mail-search/search-mark";
 import { mailRouteScope, type MailRouteScope } from "../../system/components/mail-search/mail-search-utils";
-import { useMailboxFolders } from "../../system/components/messages/use-mailbox-folders";
+import { useMailboxFolders, useMailboxLabels } from "../../system/components/messages/use-mailbox-folders";
+import { folderPathText } from "@mailflare/plugin-sdk/host/lib/folders/tree";
 import { useListFilter, type ListFilter } from "../../system/components/messages/use-list-filter";
 import { MessageListRefreshButton } from "../../system/components/messages/message-list-refresh-button";
 import { useAppBadge } from "../../system/hooks/use-app-badge";
@@ -138,9 +139,11 @@ function MailHeader({ filter, assistantEnabled, onAskAssistant, assistantButton,
 	const pathname = usePathname();
 	const { selectedMailbox } = useSelectedMailbox();
 	const folders = useMailboxFolders(selectedMailbox?.id);
+	const labels = useMailboxLabels(selectedMailbox?.id);
 	const route = useMemo(() => mailRouteScope(pathname), [pathname]);
-	const labelName = route.labelId ? folders.find((folder) => folder.id === route.labelId)?.name : undefined;
-	const mobileTitle = labelName ?? t(route.titleKey as TranslationKey);
+	const labelName = route.labelId ? labels.find((label) => label.id === route.labelId)?.name : undefined;
+	const folderTitle = route.folderId ? folderPathText(folders, route.folderId, " / ") : undefined;
+	const mobileTitle = labelName ?? folderTitle ?? t(route.titleKey as TranslationKey);
 	return (
 		<header className="flex h-14 shrink-0 items-center pe-2 text-sm md:h-16 md:gap-0 md:pe-4">
 			<div className={clsx("hidden h-full min-w-0 shrink-0 items-center gap-2 ps-3 md:flex", minimal ? "pe-2" : "md:w-[var(--sidebar-width)]")}>
