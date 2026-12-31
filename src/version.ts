@@ -1,2 +1,2 @@
 /** The Email app version, also reported as the JMAP server version. Keep equal to package.json. */
-export const EMAIL_APP_VERSION = "1.201.0";
+export const EMAIL_APP_VERSION = "1.202.0";
