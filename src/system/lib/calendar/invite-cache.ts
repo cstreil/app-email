@@ -74,6 +74,9 @@ export function fetchInviteCard(messageId: string): Promise<InviteCardData | nul
 				response?: InviteResponse | null;
 				canRespond?: boolean;
 				answeredAt?: string | null;
+				icloudReply?: string;
+				icloudCounter?: boolean;
+				appleLink?: string;
 				error?: string;
 			};
 			// The session can change while the body is being read, after the check above.
@@ -82,11 +85,18 @@ export function fetchInviteCard(messageId: string): Promise<InviteCardData | nul
 			// but leave the cache empty so the next open reads the post-answer calendar state.
 			const cacheResult = requestVersion === dataVersion;
 			if (response.ok) {
+				const unconfirmed = body.icloudReply === "unconfirmed";
+				const appleLink = unconfirmed && typeof body.appleLink === "string" && body.appleLink.startsWith("https://www.icloud.com/calendar/event/#")
+					? body.appleLink
+					: null;
 				const data = body.invite
 					? {
 						invite: body.invite, eventId: body.eventId ?? null, response: body.response ?? null, canRespond: !!body.canRespond,
 						// Kept out when the server sent none so cached shapes stay comparable.
 						...(typeof body.answeredAt === "string" && body.answeredAt ? { answeredAt: body.answeredAt } : {}),
+						...(unconfirmed ? { icloudReply: "unconfirmed" as const } : {}),
+						...(unconfirmed && body.icloudCounter === true ? { icloudCounter: true } : {}),
+						...(appleLink ? { appleLink } : {}),
 					}
 					: null;
 				if (cacheResult) cacheInviteCard(messageId, data);

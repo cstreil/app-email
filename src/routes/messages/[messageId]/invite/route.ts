@@ -7,18 +7,21 @@ import { authorizeCalendarRequest, calendarAccessError, calendarKeyCanSendInvita
 import type { ApiAuthResult } from "@mailflare/plugin-sdk/host/lib/api/key-auth-types";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { buildCounterIcs, buildReplyIcs, buildReplyText, parseCounterProposal, parseInvite, type InviteResponse, type ParsedInvite } from "@mailflare/plugin-sdk/host/lib/calendar/invite";
+import { answerICloudInvitation, dmarcDomainFromDetail, extractICloudInvitationLink, icloudReplyLinkFor, isAppleAuthenticatedSender, isICloudOrganizer, maskICloudSecret, parseStoredInviteAnswer, storedInviteAnswer, type ICloudReplyOutcome } from "@mailflare/plugin-sdk/host/lib/calendar/icloud-reply";
 import { findInviteAttachment, MAX_INVITE_BYTES } from "@mailflare/plugin-sdk/host/lib/calendar/invite-attachment";
 import { addExcludedOccurrence, normalizeInviteSender, planInviteAnswer, senderMayChangeInviteEvent, singleCalendarAddress } from "@mailflare/plugin-sdk/host/lib/calendar/invite-rules";
 import { findEventByUid, inviteEventId, inviteEventValues, listOwnAddresses, recipientInviteTimeZone, storedOrganizer, upsertEventOverride } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
 import { hasValidSessionMutationOrigin } from "@mailflare/plugin-sdk/host/lib/auth/origin";
 import { getEmailAddress, splitEmailAddressList } from "@mailflare/plugin-sdk/host/lib/email/address";
 import { getAttachmentForUser, listMessageAttachments } from "@mailflare/plugin-sdk/host/lib/email/attachments";
+import { parseRawMime } from "@mailflare/plugin-sdk/host/lib/email/parse";
 import { sendEmail } from "@mailflare/plugin-sdk/host/lib/email/send";
 import { readCloudflareAuthentication, readSesAuthentication } from "@mailflare/plugin-sdk/host/lib/email/provider-trace";
 import { getMailboxAccessLevel } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 import { listMailboxReceivingProviders } from "@mailflare/plugin-sdk/host/lib/mailboxes/domain-addresses";
 import { isOffWorkers } from "@mailflare/plugin-sdk/host/lib/runtime";
 import { getRequestTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
+import { getRequestLocale } from "@mailflare/plugin-sdk/host/lib/i18n/server";
 import type { InviteRouteParams } from "./types";
 import { appGate } from "@mailflare/plugin-sdk/host/lib/apps/gate";
 
@@ -39,7 +42,7 @@ async function loadInvite(env: CloudflareEnv, user: CurrentUser, messageId: stri
 		const invite = parseInvite(await result.object.text(), { timeZone: zone });
 		return { invite, unreadable: !invite };
 	} catch (error) {
-		console.error(`Invitation in ${messageId} could not be read`, error);
+		console.error(`Invitation in ${messageId} could not be read`, maskICloudSecret(error instanceof Error ? error.message : String(error)));
 		return { invite: null, unreadable: true };
 	}
 }
@@ -51,28 +54,64 @@ async function inviteZone(db: ReturnType<typeof getDb>, request: Request, user: 
 
 const UNREADABLE = { error: "This invitation could not be read" };
 
-/** The receiving side's DMARC verdict for an invitation message, from spam analysis or its provider trace. */
-async function messageDmarc(env: CloudflareEnv, db: ReturnType<typeof getDb>, message: typeof messages.$inferSelect): Promise<"pass" | "fail" | undefined> {
+/** The receiving side's DMARC verdict and provider trace for an invitation message. */
+async function messageAuthentication(
+	env: CloudflareEnv,
+	db: ReturnType<typeof getDb>,
+	message: typeof messages.$inferSelect,
+): Promise<{ dmarc: "pass" | "fail" | undefined; signedBy: string | null; dmarcDomain: string | null }> {
 	let signalResult: "pass" | "fail" | undefined;
 	try {
 		const signals = JSON.parse(message.spamSignals || "[]") as { id?: unknown }[];
 		if (signals.some((signal) => signal.id === "dmarc_failed")) signalResult = "fail";
 		else if (signals.some((signal) => signal.id === "dmarc_passed")) signalResult = "pass";
 	} catch { /* no signals */ }
-	if (signalResult === "fail") return "fail";
-	if (!message.rawR2Key?.startsWith("inbound/") || !message.mailboxId) return signalResult;
+	if (signalResult === "fail") return { dmarc: "fail", signedBy: null, dmarcDomain: null };
+	if (!message.rawR2Key?.startsWith("inbound/") || !message.mailboxId) return { dmarc: signalResult, signedBy: null, dmarcDomain: null };
 	const providers = await listMailboxReceivingProviders(db, [message.mailboxId]);
 	const receivedByWorker = !isOffWorkers(env) && providers.length > 0 && providers.every((provider) => provider === "cloudflare");
 	const receivedBySes = providers.length > 0 && providers.every((provider) => provider === "ses" || provider === "resend");
-	if (!receivedByWorker && !receivedBySes) return signalResult;
+	if (!receivedByWorker && !receivedBySes) return { dmarc: signalResult, signedBy: null, dmarcDomain: null };
 	const object = await env.BUCKET?.get(message.rawR2Key, { range: { offset: 0, length: 64 * 1024 } });
-	if (!object) return signalResult;
+	if (!object) return { dmarc: signalResult, signedBy: null, dmarcDomain: null };
 	const raw = await object.arrayBuffer();
 	const fromAddress = getEmailAddress(message.fromAddr);
 	const authentication = (receivedBySes ? readSesAuthentication(raw, fromAddress) : null)
 		?? (receivedByWorker ? readCloudflareAuthentication(raw, fromAddress) : null);
 	const status = authentication?.dmarc?.status?.toLowerCase();
-	return status === "pass" || status === "fail" ? status : signalResult;
+	return {
+		dmarc: status === "pass" || status === "fail" ? status : signalResult,
+		signedBy: authentication?.signedBy ?? null,
+		dmarcDomain: dmarcDomainFromDetail(authentication?.dmarc?.detail),
+	};
+}
+
+const RAW_LINK_SCAN_BYTES = 1024 * 1024;
+
+/** The decoded HTML/text of a message, or its raw source as a fallback, for finding Apple's invitation link. */
+async function inviteMailBodies(env: CloudflareEnv, message: typeof messages.$inferSelect): Promise<{ html: string | null; text: string | null; raw: string | null }> {
+	let html = message.htmlBody;
+	let text = message.textBody;
+	let raw: string | null = null;
+	if (message.rawR2Key) {
+		try {
+			const object = await env.BUCKET?.get(message.rawR2Key, { range: { offset: 0, length: RAW_LINK_SCAN_BYTES } });
+			if (object) {
+				const buffer = await object.arrayBuffer();
+				raw = new TextDecoder().decode(buffer);
+				try {
+					const parsed = await parseRawMime(buffer);
+					html = parsed.html ?? html;
+					text = parsed.text ?? text;
+				} catch {
+					// A partial or unusual raw message still gets the text scan below.
+				}
+			}
+		} catch (error) {
+			console.error(`Invitation mail body for ${message.id} could not be read`, maskICloudSecret(error instanceof Error ? error.message : String(error)));
+		}
+	}
+	return { html, text, raw };
 }
 
 /**
@@ -110,12 +149,29 @@ async function getHandler(request: Request, { params }: InviteRouteParams) {
 	const found = await findEventByUid(db, user.id, invite.uid);
 	const existing = found?.event ?? null;
 	// The answer is kept on the message so it survives a decline, which removes the event from the calendar.
-	const [stored] = await db.select({ inviteResponse: messages.inviteResponse }).from(messages).where(eq(messages.id, messageId)).limit(1);
-	const saved = stored?.inviteResponse ?? existing?.responseStatus ?? null;
+	const [storedMessage] = await db.select().from(messages).where(eq(messages.id, messageId)).limit(1);
+	const storedAnswer = parseStoredInviteAnswer(storedMessage?.inviteResponse);
+	const saved = storedAnswer?.response ?? existing?.responseStatus ?? null;
 	const response = saved === "accepted" || saved === "tentative" || saved === "declined" ? saved : null;
+	let appleLink: string | null = null;
+	if (storedAnswer?.unconfirmed && !storedAnswer.counter && response && storedMessage) {
+		const replyTo = singleCalendarAddress(invite.organizer);
+		const organizerToken = replyTo ? replyTo.slice(0, replyTo.lastIndexOf("@")) : "";
+		if (replyTo && organizerToken && isICloudOrganizer(replyTo)) {
+			const link = extractICloudInvitationLink(await inviteMailBodies(env, storedMessage), invite.uid, organizerToken);
+			if (link) appleLink = icloudReplyLinkFor(link, response);
+		}
+	}
+	const icloudReply = storedAnswer?.unconfirmed ? "unconfirmed" : undefined;
 	// The message row carries no answer timestamp, so the receipt time is the event's update; a decline
 	// removes the event and reports null, and the card falls back to its own timestamp then.
-	return NextResponse.json({ invite, eventId: existing?.id ?? null, response, canRespond: invite.method === "REQUEST" || invite.method === "PUBLISH", answeredAt: existing?.updatedAt ? new Date(existing.updatedAt).toISOString() : null });
+	return NextResponse.json({
+		invite, eventId: existing?.id ?? null, response, canRespond: invite.method === "REQUEST" || invite.method === "PUBLISH",
+		answeredAt: existing?.updatedAt ? new Date(existing.updatedAt).toISOString() : null,
+		...(icloudReply ? { icloudReply } : {}),
+		...(storedAnswer?.counter ? { icloudCounter: true } : {}),
+		...(appleLink ? { appleLink } : {}),
+	});
 }
 
 async function postHandler(request: Request, { params }: InviteRouteParams) {
@@ -151,8 +207,9 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 	const [message] = await db.select().from(messages).where(eq(messages.id, messageId)).limit(1);
 	if (!message) return NextResponse.json({ error: "Message not found" }, { status: 404 });
 
-	const dmarc = await messageDmarc(env, db, message);
+	const { dmarc, signedBy, dmarcDomain } = await messageAuthentication(env, db, message);
 	if (dmarc === "fail") return NextResponse.json({ error: "This invitation failed sender authentication" }, { status: 409 });
+	const appleSender = isAppleAuthenticatedSender({ from: message.fromAddr, dmarc, signedBy, dmarcDomain });
 	const found = await findEventByUid(db, user.id, invite.uid);
 	const existing = found?.event ?? null;
 	const id = existing?.id ?? await inviteEventId(user.id, invite.uid);
@@ -209,15 +266,23 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 		eventId = id;
 	}
 
-	// The answer on the message is shared with everyone on the mailbox, so a read-only delegate does not set it.
-	if (message.mailboxId && (await getMailboxAccessLevel(db, user, message.mailboxId))?.canSendOnBehalf) {
-		await db.update(messages).set({ inviteResponse: response }).where(eq(messages.id, messageId));
-	}
-
+	const previousInviteResponse = parseStoredInviteAnswer(message.inviteResponse)?.response ?? null;
+	const mailboxAccess = message.mailboxId ? await getMailboxAccessLevel(db, user, message.mailboxId) : null;
 	let replySent = false;
+	let icloudReply: "confirmed" | "unconfirmed" | null = null;
+	let appleLink: string | null = null;
+	let storedUnconfirmed = false;
+	let storedCounter = false;
 	// RFC 6047 section 2.3: the reply goes to the ORGANIZER property of the invitation, on any domain
 	// (iCloud uses an @imip.me.com relay), never to the message sender or Reply-To as a fallback.
 	const replyTo = singleCalendarAddress(invite.organizer);
+	const organizerToken = replyTo ? replyTo.slice(0, replyTo.lastIndexOf("@")) : "";
+	const iCloudOrganizer = !!replyTo && isICloudOrganizer(replyTo);
+	const iCloudInvitation = sendReply && invite.method === "REQUEST" && iCloudOrganizer;
+	let icloudLink: ReturnType<typeof extractICloudInvitationLink> = null;
+	if (iCloudInvitation && replyTo && organizerToken && !isCounter) {
+		icloudLink = extractICloudInvitationLink(await inviteMailBodies(env, message), invite.uid, organizerToken);
+	}
 	const invited = new Map<string, string>();
 	for (const attendee of invite.attendees) {
 		const key = normalizeInviteSender(attendee.email);
@@ -229,38 +294,98 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 		const exact = invited.get(address.toLowerCase());
 		if (exact && !candidates.some((candidate) => candidate.toLowerCase() === exact.toLowerCase())) candidates.push(exact);
 	}
-	if (sendReply && invite.method === "REQUEST" && message.mailboxId && replyTo && calendarKeyCanSendInvitations(key, message.mailboxId)) {
+	const mayReply = !!message.mailboxId && (key ? calendarKeyCanSendInvitations(key, message.mailboxId) : mailboxAccess?.canSendOnBehalf === true);
+	if (iCloudInvitation && (!message.mailboxId || !replyTo || !mayReply)) {
+		icloudReply = "unconfirmed";
+		storedUnconfirmed = true;
+		storedCounter = isCounter;
+		appleLink = icloudLink ? icloudReplyLinkFor(icloudLink, response) : null;
+	}
+	if (sendReply && invite.method === "REQUEST" && message.mailboxId && replyTo && mayReply) {
 		if (isCounter && !proposal) return NextResponse.json({ error: "Choose a valid proposed start and end" }, { status: 400 });
 		const counterProposal = isCounter ? proposal : null;
-		const verb = counterProposal ? "New time proposed" : { accepted: "Accepted", tentative: "Tentatively accepted", declined: "Declined" }[response];
-		const subject = `${verb}: ${invite.title}`.replace(/\s+/g, " ").trim();
-		let lastError: unknown = null;
-		for (const from of candidates) {
+		// The iCloud organizer relay address is over 64 characters; Apple's web link answers without mail.
+		const mayICloudReply = !counterProposal && iCloudInvitation && appleSender && candidates.length > 0 && !!icloudLink;
+		if (mayICloudReply && icloudLink) {
+			const host = `${icloudLink.partition}-calendarws.icloud.com`;
+			let locale = "en";
 			try {
-				const text = counterProposal
-					? `${buildReplyText(from, "proposed a new time for", invite.title, body.note)}\n\nProposed time: ${counterProposal.startsAt.toISOString()} - ${counterProposal.endsAt.toISOString()}`
-					: buildReplyText(from, verb.toLowerCase(), invite.title, body.note);
-				const ics = counterProposal
-					? buildCounterIcs(invite, from, counterProposal, typeof body.note === "string" && body.note.trim() ? { message: body.note } : undefined)
-					: buildReplyIcs(invite, from, response);
-				await sendEmail(env, {
-					userId: user.id, mailboxId: message.mailboxId, from, to: [replyTo],
-					subject, text,
-					inReplyTo: message.providerMessageId,
-					references: message.providerMessageId ? [message.providerMessageId] : undefined,
-					threadId: message.threadId,
-					attachments: [{ filename: counterProposal ? "counter.ics" : "reply.ics", type: `text/calendar; method=${counterProposal ? "COUNTER" : "REPLY"}; charset=utf-8`, content: new TextEncoder().encode(ics).buffer as ArrayBuffer }],
+				locale = await getRequestLocale();
+			} catch {
+				// Outside a Next request (tests and background callers) English is a safe iCloud language.
+			}
+			let outcome: ICloudReplyOutcome;
+			try {
+				outcome = await answerICloudInvitation({
+					link: icloudLink,
+					response,
+					timeZone: userZone,
+					locale,
+					readFirst: previousInviteResponse === response,
 				});
-				replySent = true;
-				break;
 			} catch (error) {
-				// This address may not be one the user can send from; try the next invited address.
-				lastError = error;
+				console.error("iCloud invitation reply failed", { messageId, host, error: error instanceof Error ? error.name : "unknown" });
+				outcome = { confirmed: false, reason: "network", host, status: null };
+			}
+			if (outcome.confirmed) {
+				icloudReply = "confirmed";
+			} else {
+				icloudReply = "unconfirmed";
+				appleLink = icloudReplyLinkFor(icloudLink, response);
+				console.error("iCloud invitation reply not confirmed", { messageId, host, status: outcome.status, reason: outcome.reason });
+			}
+		} else {
+			const verb = counterProposal ? "New time proposed" : { accepted: "Accepted", tentative: "Tentatively accepted", declined: "Declined" }[response];
+			const subject = `${verb}: ${invite.title}`.replace(/\s+/g, " ").trim();
+			let lastError: unknown = null;
+			for (const from of candidates) {
+				try {
+					const text = counterProposal
+						? `${buildReplyText(from, "proposed a new time for", invite.title, body.note)}\n\nProposed time: ${counterProposal.startsAt.toISOString()} - ${counterProposal.endsAt.toISOString()}`
+						: buildReplyText(from, verb.toLowerCase(), invite.title, body.note);
+					const ics = counterProposal
+						? buildCounterIcs(invite, from, counterProposal, typeof body.note === "string" && body.note.trim() ? { message: body.note } : undefined)
+						: buildReplyIcs(invite, from, response);
+					await sendEmail(env, {
+						userId: user.id, mailboxId: message.mailboxId, from, to: [replyTo],
+						subject, text,
+						inReplyTo: message.providerMessageId,
+						references: message.providerMessageId ? [message.providerMessageId] : undefined,
+						threadId: message.threadId,
+						attachments: [{ filename: counterProposal ? "counter.ics" : "reply.ics", type: `text/calendar; method=${counterProposal ? "COUNTER" : "REPLY"}; charset=utf-8`, content: new TextEncoder().encode(ics).buffer as ArrayBuffer }],
+					});
+					replySent = true;
+					break;
+				} catch (error) {
+					// This address may not be one the user can send from; try the next invited address.
+					lastError = error;
+				}
+			}
+			if (!replySent && candidates.length) {
+				const lastErrorMessage = lastError instanceof Error ? lastError.message : String(lastError ?? "");
+				console.error(`Invitation reply for ${messageId} failed from every invited address`, maskICloudSecret(lastErrorMessage, organizerToken));
 			}
 		}
-		if (!replySent && candidates.length) console.error(`Invitation reply for ${messageId} failed from every invited address`, lastError);
+		// For an iCloud organizer, only Apple's read-back confirms the answer. Any other result is shown honestly.
+		if (iCloudInvitation && icloudReply !== "confirmed") {
+			icloudReply = "unconfirmed";
+			storedUnconfirmed = true;
+			storedCounter = !!counterProposal;
+			appleLink = !counterProposal && icloudLink ? icloudReplyLinkFor(icloudLink, response) : null;
+		}
 	}
-	return NextResponse.json({ ok: true, eventId, replySent });
+	// The answer on the message is shared with everyone on the mailbox, so a read-only delegate does not set it.
+	if (message.mailboxId && mailboxAccess?.canSendOnBehalf) {
+		await db.update(messages).set({ inviteResponse: storedInviteAnswer(response, storedUnconfirmed, storedCounter) }).where(eq(messages.id, messageId));
+	}
+	return NextResponse.json({
+		ok: true,
+		eventId,
+		replySent,
+		...(icloudReply ? { icloudReply } : {}),
+		...(storedCounter ? { icloudCounter: true } : {}),
+		...(appleLink ? { appleLink } : {}),
+	});
 }
 
 export const GET = appGate("app-email", getHandler);
