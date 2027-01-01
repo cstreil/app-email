@@ -300,7 +300,8 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 		if (existing) {
 			await updateCalendarEvent(db, { id, userId: user.id }, updateValues, { schemaReady, existing, rawBody: rawBody(id) });
 		} else {
-			await insertCalendarEvent(db, user.id, { id, userId: user.id, mailboxId: message.mailboxId, color: response === "tentative" ? "#7c3aed" : "#2563eb", ...insertValues }, { schemaReady, rawBody: rawBody(id) });
+			// The tentative violet is the event's own colour; an accepted/declined invitation uses the calendar's colour.
+			await insertCalendarEvent(db, user.id, { id, userId: user.id, mailboxId: message.mailboxId, color: response === "tentative" ? "#7c3aed" : "#2563eb", useCalendarColor: response !== "tentative", ...insertValues }, { schemaReady, rawBody: rawBody(id) });
 		}
 		eventId = id;
 	}
