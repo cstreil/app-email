@@ -85,6 +85,7 @@ export function fetchInviteCard(messageId: string): Promise<InviteCardData | nul
 			// but leave the cache empty so the next open reads the post-answer calendar state.
 			const cacheResult = requestVersion === dataVersion;
 			if (response.ok) {
+				const gone = body.icloudReply === "gone";
 				const unconfirmed = body.icloudReply === "unconfirmed";
 				const appleLink = unconfirmed && typeof body.appleLink === "string" && body.appleLink.startsWith("https://www.icloud.com/calendar/event/#")
 					? body.appleLink
@@ -95,6 +96,7 @@ export function fetchInviteCard(messageId: string): Promise<InviteCardData | nul
 						// Kept out when the server sent none so cached shapes stay comparable.
 						...(typeof body.answeredAt === "string" && body.answeredAt ? { answeredAt: body.answeredAt } : {}),
 						...(unconfirmed ? { icloudReply: "unconfirmed" as const } : {}),
+						...(gone ? { icloudReply: "gone" as const } : {}),
 						...(unconfirmed && body.icloudCounter === true ? { icloudCounter: true } : {}),
 						...(appleLink ? { appleLink } : {}),
 					}

@@ -18,7 +18,7 @@ import { formatUserDate } from "@mailflare/plugin-sdk/host/lib/time/utils";
 const SEND_DELAY_MS = 8000;
 const NOTIFY_KEY = "invite-notify-default";
 
-type Snapshot = { answered: InviteResponse | null; eventId: string | null; unconfirmed: boolean; counter: boolean; appleLink: string | null };
+type Snapshot = { answered: InviteResponse | null; eventId: string | null; unconfirmed: boolean; counter: boolean; gone: boolean; appleLink: string | null };
 
 function isICloudOrganizerAddress(address: string | null | undefined): boolean {
 	return (address ?? "").trim().toLowerCase().endsWith("@imip.me.com");
@@ -62,6 +62,7 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 	const [loading, setLoading] = useState(initial === undefined);
 	const [inFlight, setInFlight] = useState<InviteResponse | null>(null);
 	const [icloudUnconfirmed, setIcloudUnconfirmed] = useState(initial?.icloudReply === "unconfirmed");
+	const [icloudGone, setIcloudGone] = useState(initial?.icloudReply === "gone");
 	const [counterUnconfirmed, setCounterUnconfirmed] = useState(initial?.icloudCounter === true);
 	const [appleLink, setAppleLink] = useState<string | null>(initial?.appleLink ?? null);
 	const [menuOpen, setMenuOpen] = useState(false);
@@ -90,13 +91,15 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 		eventId: initial?.eventId ?? null,
 		unconfirmed: initial?.icloudReply === "unconfirmed",
 		counter: initial?.icloudCounter === true,
+		gone: initial?.icloudReply === "gone",
 		appleLink: initial?.appleLink ?? null,
 	});
 	const mountedRef = useRef(true);
-	const unconfirmedRef = useRef<{ link: string | null } | null>(
-		initial?.icloudReply === "unconfirmed" ? { link: initial?.appleLink ?? null } : null,
+	const unconfirmedRef = useRef<{ link: string | null; gone: boolean } | null>(
+		initial?.icloudReply === "unconfirmed" ? { link: initial?.appleLink ?? null, gone: false }
+			: initial?.icloudReply === "gone" ? { link: null, gone: true } : null,
 	);
-	const notifyRef = useRef<(link: string | null) => void>(() => {});
+	const notifyRef = useRef<(link: string | null, gone?: boolean) => void>(() => {});
 	const storageKey = `invite-pending:${messageId}`;
 
 	function buildIntentBody(intent: SendIntent) {
@@ -131,6 +134,7 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 		setEventId(pending.prev.eventId);
 		setIcloudUnconfirmed(pending.prev.unconfirmed);
 		setCounterUnconfirmed(pending.prev.counter);
+		setIcloudGone(pending.prev.gone);
 		setAppleLink(pending.prev.appleLink);
 	}
 
@@ -138,14 +142,14 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 		scheduleSend({ response, sendReply: true, note: "", counter: null });
 	}
 
-	function notifyUnconfirmed(link: string | null) {
-		const message = link ? t("invite.icloudNotConfirmed") : t("invite.icloudNotDelivered");
+	function notifyUnconfirmed(link: string | null, gone = false) {
+		const message = gone ? t("invite.icloudEventGone") : link ? t("invite.icloudNotConfirmed") : t("invite.icloudNotDelivered");
 		let toastId = "";
 		toastId = toast(() => (
 			<span className="flex flex-col gap-1 text-left">
 				<span>{message}</span>
 				<span className="flex flex-wrap items-center gap-2">
-					{link && (
+					{!gone && link && (
 						<a href={link} target="_blank" rel="noopener noreferrer" className="font-semibold underline">
 							{t("invite.openAppleInvitation")}
 						</a>
@@ -176,6 +180,7 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 			if (!result.ok) throw new Error(data.error ?? (pending.counter ? t("invite.counterFailed") : t("invite.failed")));
 			const nextEventId = data.eventId ?? null;
 			setEventId(nextEventId);
+			const gone = data.icloudReply === "gone";
 			const unconfirmed = data.icloudReply === "unconfirmed";
 			const counter = unconfirmed && (!!pending.counter || data.icloudCounter === true);
 			const unconfirmedLink = unconfirmed ? validAppleLink(data.appleLink) : null;
@@ -187,18 +192,21 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 					response: pending.response,
 					canRespond: currentInvite.method === "REQUEST" || currentInvite.method === "PUBLISH",
 					answeredAt: new Date().toISOString(),
-					...(unconfirmed ? { icloudReply: "unconfirmed" as const } : {}),
+					...(gone ? { icloudReply: "gone" as const } : unconfirmed ? { icloudReply: "unconfirmed" as const } : {}),
 					...(counter ? { icloudCounter: true } : {}),
 					...(unconfirmedLink ? { appleLink: unconfirmedLink } : {}),
 				});
 			}
-			confirmedRef.current = { answered: pending.response, eventId: nextEventId, unconfirmed, counter, appleLink: unconfirmedLink };
-			unconfirmedRef.current = unconfirmed ? { link: unconfirmedLink } : null;
+			confirmedRef.current = { answered: pending.response, eventId: nextEventId, unconfirmed, counter, gone, appleLink: unconfirmedLink };
+			unconfirmedRef.current = gone ? { link: null, gone: true } : unconfirmed ? { link: unconfirmedLink, gone: false } : null;
 			setIcloudUnconfirmed(unconfirmed);
+			setIcloudGone(gone);
 			setCounterUnconfirmed(counter);
 			setAppleLink(unconfirmedLink);
 			if (pending.toastId) toast.dismiss(pending.toastId);
-			if (unconfirmed) {
+			if (gone) {
+				if (!mountedRef.current) notifyUnconfirmed(null, true);
+			} else if (unconfirmed) {
 				// No duplicate toast while the card is still visible; it becomes a global toast only after leaving.
 				if (!mountedRef.current) notifyUnconfirmed(unconfirmedLink);
 			} else if (pending.counter) {
@@ -213,8 +221,9 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 			setEventId(confirmed.eventId);
 			setIcloudUnconfirmed(confirmed.unconfirmed);
 			setCounterUnconfirmed(confirmed.counter);
+			setIcloudGone(confirmed.gone);
 			setAppleLink(confirmed.appleLink);
-			unconfirmedRef.current = confirmed.unconfirmed ? { link: confirmed.appleLink } : null;
+			unconfirmedRef.current = confirmed.gone ? { link: null, gone: true } : confirmed.unconfirmed ? { link: confirmed.appleLink, gone: false } : null;
 			toast.error(error instanceof Error ? error.message : (pending.counter ? t("invite.counterFailed") : t("invite.failed")));
 		} finally {
 			setInFlight(null);
@@ -229,7 +238,7 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 		mountedRef.current = true;
 		return () => {
 			mountedRef.current = false;
-			if (unconfirmedRef.current) notifyRef.current(unconfirmedRef.current.link);
+			if (unconfirmedRef.current) notifyRef.current(unconfirmedRef.current.link, unconfirmedRef.current.gone);
 		};
 	}, []);
 	useEffect(() => () => {
@@ -299,12 +308,13 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 	}, [messageId]);
 
 	function scheduleSend(intent: SendIntent) {
-		const prev: Snapshot = { answered, eventId, unconfirmed: icloudUnconfirmed, counter: counterUnconfirmed, appleLink };
+		const prev: Snapshot = { answered, eventId, unconfirmed: icloudUnconfirmed, counter: counterUnconfirmed, gone: icloudGone, appleLink };
 		sentRef.current = false;
 		if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
 		if (pendingRef.current?.toastId) toast.dismiss(pendingRef.current.toastId);
 		setAnswered(intent.response);
 		setIcloudUnconfirmed(false);
+		setIcloudGone(false);
 		setCounterUnconfirmed(false);
 		setAppleLink(null);
 		// A decline removes the event, so the calendar link hides at once; anything else keeps it.
@@ -384,14 +394,17 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 				setEventId(data?.eventId ?? null);
 				setAnswered(data?.response ?? null);
 				setIcloudUnconfirmed(data?.icloudReply === "unconfirmed");
+				setIcloudGone(data?.icloudReply === "gone");
 				setCounterUnconfirmed(data?.icloudCounter === true);
-				unconfirmedRef.current = data?.icloudReply === "unconfirmed" ? { link: data?.appleLink ?? null } : null;
+				unconfirmedRef.current = data?.icloudReply === "gone" ? { link: null, gone: true }
+					: data?.icloudReply === "unconfirmed" ? { link: data?.appleLink ?? null, gone: false } : null;
 				setAppleLink(data?.appleLink ?? null);
 				confirmedRef.current = {
 					answered: data?.response ?? null,
 					eventId: data?.eventId ?? null,
 					unconfirmed: data?.icloudReply === "unconfirmed",
 					counter: data?.icloudCounter === true,
+					gone: data?.icloudReply === "gone",
 					appleLink: data?.appleLink ?? null,
 				};
 				setLoading(false);
@@ -475,7 +488,7 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 
 	return (
 		<section className={clsx("relative rounded-[10px] bg-field p-4", className)}>
-			{!cancelled && (
+			{!cancelled && !icloudGone && (
 				<div className="absolute right-2 top-2" ref={menuRef}>
 					<Button ref={overflowBtnRef} type="button" variant="round" size="round" aria-label={t("invite.moreOptions")} title={t("invite.moreOptions")} aria-haspopup="menu" aria-expanded={menuOpen} disabled={inFlight !== null} onClick={() => setMenuOpen((open) => !open)} className="text-neutral-600 before:hidden">
 						<MoreVerticalOutline size={14} weight="fill" aria-hidden="true" />
@@ -513,7 +526,7 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 					<div className="mt-3 flex flex-wrap items-center gap-2">
 						{cancelled ? (
 							<Button size="sm" disabled={inFlight !== null || !eventId} onClick={() => scheduleSend({ response: "declined", sendReply: readNotifyDefault(), note: "", counter: null })} variant="outline" className="rounded-full border-0 bg-surface px-4 text-fg-secondary hover:bg-surface-muted">{t("invite.removeFromCalendar")}</Button>
-						) : (
+						) : icloudGone ? null : (
 							<>
 								{selectedResponse ? (
 									<MessageActionMenu
@@ -547,18 +560,22 @@ export function MessageInviteCard({ messageId, hasCalendarAttachment, className 
 								})}
 							</>
 						)}
-						{eventId && answered !== "declined" && <a href={`/calendar?event=${eventId}`} className="ms-auto text-xs font-medium text-accent hover:underline">{t("invite.viewOnCalendar")}</a>}
+						{!icloudGone && eventId && answered !== "declined" && <a href={`/calendar?event=${eventId}`} className="ms-auto text-xs font-medium text-accent hover:underline">{t("invite.viewOnCalendar")}</a>}
 					</div>
-					{icloudUnconfirmed && (
+					{(icloudUnconfirmed || icloudGone) && (
 						<div role="status" className="mt-3 rounded-lg border border-line bg-surface p-3 text-xs text-fg-secondary">
-							<p>{appleLink ? t("invite.icloudNotConfirmed") : t("invite.icloudNotDelivered")}</p>
+							<p>{icloudGone ? t("invite.icloudEventGone") : appleLink ? t("invite.icloudNotConfirmed") : t("invite.icloudNotDelivered")}</p>
 							<div className="mt-2 flex flex-wrap items-center gap-2">
-								{appleLink && (
+								{!icloudGone && appleLink && (
 									<a href={appleLink} target="_blank" rel="noopener noreferrer" className="inline-flex items-center rounded-full bg-primary px-3 py-1.5 text-xs font-medium text-white hover:opacity-90">
 										{t("invite.openAppleInvitation")}
 									</a>
 								)}
-								{answered && !counterUnconfirmed && (
+								{icloudGone ? (
+									<Button size="sm" variant="outline" disabled={inFlight !== null} onClick={() => scheduleSend({ response: "declined", sendReply: readNotifyDefault(), note: "", counter: null })} className="rounded-full px-3 text-xs">
+										{t("invite.removeFromCalendar")}
+									</Button>
+								) : answered && !counterUnconfirmed && (
 									<Button size="sm" variant="outline" disabled={inFlight !== null} onClick={() => retryAnswer(answered)} className="rounded-full px-3 text-xs">
 										{t("undo.retry")}
 									</Button>

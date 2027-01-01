@@ -27,8 +27,8 @@ export type InviteCardData = {
 	canRespond?: boolean;
 	/** When the answer last changed, from the calendar row; absent for unanswered or declined answers. */
 	answeredAt?: string | null;
-	/** Set when Apple did not confirm the stored answer; the card keeps showing the calm notice until confirmed. */
-	icloudReply?: "unconfirmed";
+	/** Set when Apple did not confirm the stored answer or the event was deleted at iCloud. */
+	icloudReply?: "unconfirmed" | "gone";
 	/** Set when the unconfirmed answer was a counter proposal; no simple retry or Apple link applies. */
 	icloudCounter?: boolean;
 	/** Apple's own page link for the stored answer when the invitation mail has a valid link. */
