@@ -23,6 +23,11 @@ export function unsupportedFilter(description: string): JmapError {
 	return new JmapError("unsupportedFilter", description);
 }
 
+/** RFC 8620 §5.5: a sort the server cannot apply is an error, never a silent ignore. */
+export function unsupportedSort(description: string): JmapError {
+	return new JmapError("unsupportedSort", description);
+}
+
 /** RFC 7807 problem document for request-level failures. */
 export function problemResponse(type: string, status: number, detail: string, extra: Record<string, unknown> = {}): Response {
 	return new Response(JSON.stringify({ type: `urn:ietf:params:jmap:error:${type}`, status, detail, ...extra }), {

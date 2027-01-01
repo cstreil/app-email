@@ -57,15 +57,22 @@ export async function listLabelsByMailbox(ctx: JmapContext, mailboxIds: string[]
 	return result;
 }
 
+/** Default label order shared by Label/get and Label/query: mailbox order, sortOrder, name, id. */
+export function compareLabels(left: JmapLabel, right: JmapLabel, mailboxOrder: ReadonlyMap<string, number>): number {
+	const byMailbox = (mailboxOrder.get(left.mailboxId) ?? 0) - (mailboxOrder.get(right.mailboxId) ?? 0);
+	if (byMailbox !== 0) return byMailbox;
+	if (left.sortOrder !== right.sortOrder) return left.sortOrder - right.sortOrder;
+	const byName = left.name.localeCompare(right.name);
+	if (byName !== 0) return byName;
+	return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+}
+
 /** Every label in the account's accessible mailboxes. */
 export async function listAccessibleLabels(ctx: JmapContext): Promise<JmapLabel[]> {
 	const mailboxes = await listJmapMailboxes(ctx);
 	const byMailbox = await listLabelsByMailbox(ctx, mailboxes.map((mailbox) => mailbox.id));
 	const order = new Map(mailboxes.map((mailbox, index) => [mailbox.id, index]));
-	return mailboxes.flatMap((mailbox) => byMailbox.get(mailbox.id) ?? []).sort((a, b) => {
-		const mailboxOrder = (order.get(a.mailboxId) ?? 0) - (order.get(b.mailboxId) ?? 0);
-		return mailboxOrder || a.sortOrder - b.sortOrder || a.name.localeCompare(b.name);
-	});
+	return mailboxes.flatMap((mailbox) => byMailbox.get(mailbox.id) ?? []).sort((a, b) => compareLabels(a, b, order));
 }
 
 /** Keyword strings of each message's own labels, by message id. Never expands to siblings of a thread. */

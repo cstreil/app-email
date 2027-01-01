@@ -2,7 +2,7 @@ import type { JmapAreaAdapter, JmapAreaMethod } from "@mailflare/plugin-sdk/host
 import { CAPABILITY_CALENDARS, CAPABILITY_CORE, CAPABILITY_LABELS, CAPABILITY_LABELS_DEPRECATED, CAPABILITY_MAIL, CAPABILITY_SERVER, CAPABILITY_SUBMISSION, LIMITS } from "./constants";
 import { JmapError } from "./errors";
 import { mailboxChanges, mailboxGet, mailboxQuery, mailboxSet } from "./mailboxes";
-import { labelChanges, labelGet, labelSet } from "./labels-methods";
+import { labelChanges, labelGet, labelQuery, labelSet } from "./labels-methods";
 import { emailChanges, emailGet, emailImport, emailQuery, emailQueryChanges, emailSet, emailUnsupported, searchSnippetGet, threadChanges, threadGet } from "./emails";
 import { emailSubmissionChanges, emailSubmissionGet, emailSubmissionQuery, emailSubmissionSet, identityChanges, identityGet, identitySet } from "./identities";
 import { areaContext, loadJmapAreas } from "./areas";
@@ -18,6 +18,7 @@ const MAIL_METHODS: Record<string, JmapMethodHandler> = {
 	"Mailbox/queryChanges": async () => ({ type: "cannotCalculateChanges" }),
 	"Mailbox/set": mailboxSet,
 	"Label/get": labelGet,
+	"Label/query": labelQuery,
 	"Label/changes": labelChanges,
 	"Label/set": labelSet,
 	"Thread/get": threadGet,

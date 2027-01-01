@@ -1,13 +1,13 @@
 import { CAPABILITY_LABELS, CAPABILITY_LABELS_DEPRECATED, LIMITS } from "./constants";
-import { invalidArguments } from "./errors";
+import { invalidArguments, unsupportedFilter, unsupportedSort } from "./errors";
 import { labelChangesSince } from "./changes";
-import { listAccessibleLabels, labelObject, findAccessibleLabel } from "./labels";
+import { listAccessibleLabels, labelObject, findAccessibleLabel, compareLabels } from "./labels";
 import { listJmapMailboxes } from "./access";
 import { getEmailState, getLabelState } from "./state";
 import { isArgumentObject, responseMap } from "./request-utils";
 import { isValidKeyword, normalizeKeyword } from "./keywords";
 import { createLabel, deleteLabel, LabelError, updateLabel } from "@mailflare/plugin-sdk/host/lib/labels/service";
-import type { JmapContext, JmapMethodHandler, JmapSetError } from "./types";
+import type { Comparator, JmapContext, JmapMethodHandler, JmapSetError } from "./types";
 
 const UNKNOWN_METHOD = { type: "unknownMethod", description: `This method needs the ${CAPABILITY_LABELS} capability` };
 
@@ -16,6 +16,14 @@ function hasLabelsCapability(ctx: JmapContext): boolean {
 }
 
 const LABEL_PROPERTIES = new Set(["id", "mailboxId", "name", "color", "keyword", "sortOrder"]);
+const LABEL_FILTERS: Record<string, true> = { mailboxId: true, name: true };
+const LABEL_SORT_PROPERTIES: Record<string, true> = { name: true, sortOrder: true };
+/** The collations the Session advertises, each as the folding it applies before comparing. */
+const LABEL_COLLATIONS: Record<string, (value: string) => string> = {
+	"i;ascii-casemap": (value) => value.replace(/[A-Z]/g, (char) => char.toLowerCase()),
+	"i;unicode-casemap": (value) => value.toLowerCase(),
+};
+const DEFAULT_COLLATION = "i;unicode-casemap";
 
 function pickLabel(label: ReturnType<typeof labelObject>, properties: unknown): Record<string, unknown> {
 	if (properties === undefined || properties === null) return label;
@@ -33,9 +41,11 @@ export const labelGet: JmapMethodHandler = async (ctx, args) => {
 	if (!hasLabelsCapability(ctx)) return UNKNOWN_METHOD;
 	const ids = args.ids as string[] | null | undefined;
 	if (ids !== undefined && ids !== null && (!Array.isArray(ids) || ids.some((id) => typeof id !== "string"))) throw invalidArguments("ids must be an array of ids or null");
-	if (ids && ids.length > LIMITS.maxObjectsInGet) return { type: "requestTooLarge" };
 	const properties = args.properties;
 	const all = await listAccessibleLabels(ctx);
+	if (!ids && all.length > LIMITS.maxObjectsInGet) {
+		return { type: "requestTooLarge", description: "Label/get without ids cannot return more than 200 labels; use Label/query to page through them" };
+	}
 	const wanted = ids ? all.filter((label) => ids.includes(label.id)) : all;
 	const found = new Set(wanted.map((label) => label.id));
 	return {
@@ -43,6 +53,98 @@ export const labelGet: JmapMethodHandler = async (ctx, args) => {
 		state: await getLabelState(ctx),
 		list: wanted.map((label) => pickLabel(labelObject(label), properties)),
 		notFound: ids ? ids.filter((id) => !found.has(id)) : [],
+	};
+};
+
+function compareLabelNames(left: string, right: string, collation: string): number {
+	const fold = LABEL_COLLATIONS[collation];
+	const a = fold(left);
+	const b = fold(right);
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function labelComparators(value: unknown): Comparator[] {
+	if (value === undefined || value === null) return [];
+	if (!Array.isArray(value) || value.some((item) => !isArgumentObject(item) || typeof item.property !== "string")) {
+		throw invalidArguments("sort must be an array of comparators");
+	}
+	for (const item of value as Array<Record<string, unknown>>) {
+		if (!Object.hasOwn(LABEL_SORT_PROPERTIES, item.property as string)) throw unsupportedSort(`Cannot sort labels by ${String(item.property)}`);
+		const collation = item.collation === undefined || item.collation === null ? DEFAULT_COLLATION : item.collation;
+		if (typeof collation !== "string" || !Object.hasOwn(LABEL_COLLATIONS, collation)) throw unsupportedSort(`Unsupported collation: ${String(item.collation)}`);
+		if (item.isAscending !== undefined && typeof item.isAscending !== "boolean") {
+			throw invalidArguments("sort isAscending must be a boolean");
+		}
+	}
+	return value as Comparator[];
+}
+
+export const labelQuery: JmapMethodHandler = async (ctx, args) => {
+	if (!hasLabelsCapability(ctx)) return UNKNOWN_METHOD;
+	if (args.filter !== undefined && args.filter !== null && !isArgumentObject(args.filter)) throw invalidArguments("filter must be an object");
+	const filter = (args.filter ?? {}) as Record<string, unknown>;
+	for (const key of Object.keys(filter)) {
+		if (!Object.hasOwn(LABEL_FILTERS, key)) throw unsupportedFilter(`Unsupported Label filter condition: ${key}`);
+	}
+	if ("mailboxId" in filter && typeof filter.mailboxId !== "string") throw invalidArguments("mailboxId filter must be an id");
+	if ("name" in filter && typeof filter.name !== "string") throw invalidArguments("name filter must be a string");
+	const comparators = labelComparators(args.sort);
+
+	let position = 0;
+	if (args.position !== undefined && args.position !== null) {
+		if (typeof args.position !== "number" || !Number.isInteger(args.position)) throw invalidArguments("position must be an integer");
+		position = args.position;
+	}
+	let requestedLimit: number | null = null;
+	if (args.limit !== undefined && args.limit !== null) {
+		if (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 0) throw invalidArguments("limit must be a non-negative integer");
+		requestedLimit = args.limit;
+	}
+	// Keep the ids usable as a #ids back reference into Label/get.
+	const limit = requestedLimit === null ? LIMITS.maxObjectsInGet : Math.min(requestedLimit, LIMITS.maxObjectsInGet);
+	const anchor = args.anchor;
+	if (anchor !== undefined && anchor !== null && typeof anchor !== "string") throw invalidArguments("anchor must be an id");
+	let anchorOffset = 0;
+	if (args.anchorOffset !== undefined && args.anchorOffset !== null) {
+		if (typeof args.anchorOffset !== "number" || !Number.isInteger(args.anchorOffset)) throw invalidArguments("anchorOffset must be an integer");
+		anchorOffset = args.anchorOffset;
+	}
+	if (args.calculateTotal !== undefined && args.calculateTotal !== null && typeof args.calculateTotal !== "boolean") {
+		throw invalidArguments("calculateTotal must be a boolean");
+	}
+
+	const [mailboxes, all] = await Promise.all([listJmapMailboxes(ctx), listAccessibleLabels(ctx)]);
+	const mailboxOrder = new Map(mailboxes.map((mailbox, index) => [mailbox.id, index]));
+	const filterName = typeof filter.name === "string" ? filter.name.toLowerCase() : null;
+	const rows = all.filter((label) => {
+		if (typeof filter.mailboxId === "string" && label.mailboxId !== filter.mailboxId) return false;
+		if (filterName !== null && !label.name.toLowerCase().includes(filterName)) return false;
+		return true;
+	});
+	rows.sort((left, right) => {
+		for (const item of comparators) {
+			const raw = item.property === "sortOrder" ? left.sortOrder - right.sortOrder : compareLabelNames(left.name, right.name, item.collation ?? DEFAULT_COLLATION);
+			if (raw !== 0) return item.isAscending === false ? -raw : raw;
+		}
+		return compareLabels(left, right, mailboxOrder);
+	});
+	const total = rows.length;
+	if (anchor != null) {
+		const index = rows.findIndex((label) => label.id === anchor);
+		if (index < 0) return { type: "anchorNotFound" };
+		// An offset that reaches before the first result clamps to 0 (RFC 8620 §5.5).
+		position = Math.max(index + anchorOffset, 0);
+	} else if (position < 0) {
+		position = Math.max(total + position, 0);
+	}
+	return {
+		accountId: ctx.accountId,
+		queryState: await getLabelState(ctx),
+		canCalculateChanges: false,
+		position,
+		ids: rows.slice(position, position + limit).map((label) => label.id),
+		...(args.calculateTotal === true ? { total } : {}),
+		...(requestedLimit === null || requestedLimit > limit ? { limit } : {}),
 	};
 };
 
