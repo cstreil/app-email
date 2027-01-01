@@ -84,6 +84,7 @@ async function sessionContent(
 				if (typeof extra.capability !== "string" || !extra.capability) continue;
 				capabilities[extra.capability] = extra.sessionCapability ?? {};
 				accountCapabilities[extra.capability] = extra.accountCapability ?? {};
+				if (extra.primaryAccount) primaryAccounts[extra.capability] = ctx.accountId;
 			}
 		} catch (error) {
 			console.error("JMAP area is not available for this session", error);

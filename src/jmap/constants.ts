@@ -3,6 +3,8 @@ export const CAPABILITY_MAIL = "urn:ietf:params:jmap:mail";
 export const CAPABILITY_SUBMISSION = "urn:ietf:params:jmap:submission";
 export const CAPABILITY_SERVER = "https://hyprflare.app/jmap/server";
 export const CAPABILITY_LABELS = "https://hyprflare.app/jmap/labels";
+/** Calendar area's vendor capability (inviteStatus and unconfirmed answers). */
+export const CAPABILITY_CALENDARS = "https://hyprflare.app/jmap/calendars";
 /** Deprecated former name of CAPABILITY_LABELS; still advertised and accepted with the same meaning. */
 export const CAPABILITY_LABELS_DEPRECATED = "https://streil.me/jmap/labels";
 

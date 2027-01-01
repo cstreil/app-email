@@ -263,8 +263,8 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 		// A DAV series keeps its overrides as rows under dav_object_id; native series keep them in calendar_event_overrides.
 		if (isDavResource) {
 			batch.push(db.delete(calendarEvents).where(and(eq(calendarEvents.userId, user.id), eq(calendarEvents.davObjectId, existing.id), eq(calendarEvents.recurrenceId, plan.occurrence))));
-			// The stored body still holds the override VEVENT: drop it so the next read regenerates from the rows.
-			batch.push(db.update(davCalendarObjects).set({ body: null, rowsHash: null, updatedAt: new Date() }).where(and(eq(davCalendarObjects.id, existing.id), eq(davCalendarObjects.userId, user.id))));
+			// Keep the client's body (unmapped lines, alarms) and mark only its rows stale so readers merge from rows.
+			batch.push(db.update(davCalendarObjects).set({ rowsHash: null }).where(and(eq(davCalendarObjects.id, existing.id), eq(davCalendarObjects.userId, user.id))));
 		}
 		await deleteEventOverride(db, existing.id, plan.occurrence.getTime(), { batch, skipParentUpdate: true });
 		await db.batch(batch as never);
@@ -276,7 +276,7 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 		await updateCalendarEvent(db, { id: existing.id, userId: user.id }, {
 			responseStatus: response, inviteSender: existing.inviteSender || sender, timeZone: existing.timeZone ?? userZone,
 			uid: existing.uid ?? invite.uid, organizer, participants: participantsFor(existing), inviteDtstamp: existing.inviteDtstamp ?? invite.dtstamp ?? null,
-		}, { schemaReady, existing, rawBody: rawBody(existing.id), syncLegacy: false });
+		}, { schemaReady, existing, rawBody: invite.recurrenceId ? null : rawBody(existing.id), syncLegacy: false });
 		eventId = existing.id;
 	} else if (plan.action === "upsert-override" && existing) {
 		// Answering one occurrence of a series edits only that occurrence; the series row keeps its times and
