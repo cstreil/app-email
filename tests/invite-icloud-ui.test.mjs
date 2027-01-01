@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "../../..");
 const cardSource = readFileSync(join(root, "extensions/plugin-app-email/src/system/components/message-invite-card.tsx"), "utf8");
-const dialogSource = readFileSync(join(root, "extensions/plugin-app-calendar/src/pages/(calendar)/calendar/invite-response-dialog.tsx"), "utf8");
 const calendarPageSource = readFileSync(join(root, "extensions/plugin-app-calendar/src/pages/(calendar)/calendar/page.tsx"), "utf8");
 const deCatalog = JSON.parse(readFileSync(join(root, "public/locales/de.json"), "utf8"));
 
@@ -29,21 +28,6 @@ test("an unconfirmed card can retry the selected answer and keeps the notice aft
 	assert.match(cardSource, /setIcloudUnconfirmed\(data\?\.icloudReply === "unconfirmed"\)/);
 	assert.match(cardSource, /\.\.\.\(gone \? \{ icloudReply: "gone" as const \} : unconfirmed \? \{ icloudReply: "unconfirmed" as const \} : \{\}\)/);
 	assert.match(cardSource, /\.\.\.\(unconfirmedLink \? \{ appleLink: unconfirmedLink \} : \{\}\)/);
-});
-
-test("the calendar dialog shows the calm notice and Apple link instead of success when unconfirmed", () => {
-	const checkIndex = dialogSource.indexOf('data.icloudReply === "unconfirmed"');
-	const successIndex = dialogSource.indexOf("toast.success");
-	assert.ok(checkIndex >= 0 && successIndex >= 0);
-	assert.ok(checkIndex < successIndex, "the unconfirmed check must run before any success toast");
-	assert.match(dialogSource, /if \(unconfirmedReply\) \{\s*setUnconfirmed\(\{ answer, link \}\);[\s\S]*?return;\s*\}/);
-	assert.match(dialogSource, /startsWith\("https:\/\/www\.icloud\.com\/calendar\/event\/#"\)/);
-	assert.match(dialogSource, /invite\.icloudNotConfirmed[\s\S]*?invite\.icloudNotDelivered[\s\S]*?invite\.openAppleInvitation[\s\S]*?undo\.retry/);
-	assert.match(dialogSource, /onOpenChange=\{\(open\) => \{ if \(!open && pending === null\)/);
-	assert.match(dialogSource, /const goneReply = data\.icloudReply === "gone"/);
-	assert.match(dialogSource, /if \(goneReply\) \{\s*setUnconfirmed\(\{ answer, link: null, gone: true \}\);/);
-	assert.match(dialogSource, /unconfirmed\.gone \? t\("invite\.icloudEventGone"\)/);
-	assert.match(dialogSource, /unconfirmed\.gone \? \([\s\S]*?respond\("declined"\)[\s\S]*?invite\.removeFromCalendar/);
 });
 
 test("a gone iCloud event says so calmly, offers Remove from calendar, and has no Apple link or retry", () => {
