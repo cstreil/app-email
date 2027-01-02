@@ -1,7 +1,7 @@
 import { and, eq, or } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
-import { calendarEvents, davCalendarObjects, messages } from "@mailflare/plugin-sdk/host/db/schema";
+import { calendarEvents, calendarOccurrenceResponses, davCalendarObjects, messages } from "@mailflare/plugin-sdk/host/db/schema";
 import { getCurrentUser } from "@mailflare/plugin-sdk/host/lib/auth/cookies";
 import { authorizeCalendarRequest, calendarAccessError, calendarKeyCanSendInvitations } from "@mailflare/plugin-sdk/host/lib/calendar/api-auth";
 import type { ApiAuthResult } from "@mailflare/plugin-sdk/host/lib/api/key-auth-types";
@@ -18,6 +18,7 @@ import { getEmailAddress, splitEmailAddressList } from "@mailflare/plugin-sdk/ho
 import { getAttachmentForUser, listMessageAttachments } from "@mailflare/plugin-sdk/host/lib/email/attachments";
 import { parseRawMime } from "@mailflare/plugin-sdk/host/lib/email/parse";
 import { sendEmail } from "@mailflare/plugin-sdk/host/lib/email/send";
+import { getAuthorizedSenderAddress } from "@mailflare/plugin-sdk/host/lib/email/sender";
 import { readCloudflareAuthentication, readSesAuthentication } from "@mailflare/plugin-sdk/host/lib/email/provider-trace";
 import { getMailboxAccessLevel } from "@mailflare/plugin-sdk/host/lib/mailboxes/access";
 import { listMailboxReceivingProviders } from "@mailflare/plugin-sdk/host/lib/mailboxes/domain-addresses";
@@ -245,6 +246,23 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 		attendeeResponses: row?.attendeeResponses ?? null, existing: row?.participants ?? null,
 	});
 	const rawBody = (eventId: string) => !isDavResource && rawText ? { body: rawText, uid: invite.uid, name: `${eventId}.ics` } : null;
+	let occurrenceAnswerGuest: string | null = null;
+	const recordOccurrenceAnswer = async (eventId: string): Promise<void> => {
+		if (!schemaReady || !invite.recurrenceId || !occurrenceAnswerGuest) return;
+		const occurrenceMs = invite.recurrenceId.getTime();
+		const now = new Date();
+		await db.insert(calendarOccurrenceResponses).values({
+			id: `${eventId}_resp_${occurrenceMs}_${occurrenceAnswerGuest}`,
+			eventId,
+			occurrenceMs,
+			guest: occurrenceAnswerGuest,
+			status: response,
+			updatedAt: now,
+		}).onConflictDoUpdate({
+			target: [calendarOccurrenceResponses.eventId, calendarOccurrenceResponses.occurrenceMs, calendarOccurrenceResponses.guest],
+			set: { status: response, updatedAt: now },
+		});
+	};
 	const applyLocalCalendarAnswer = async (): Promise<string | null> => {
 	let eventId: string | null = null;
 	if (plan.action === "delete") {
@@ -273,10 +291,13 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 		eventId = existing?.id ?? null;
 	} else if (plan.action === "status" && existing) {
 		// The calendar already holds a newer revision of this invitation; record the answer without reverting it.
+		// One occurrence's answer belongs to that occurrence, never to the whole series.
 		await updateCalendarEvent(db, { id: existing.id, userId: user.id }, {
-			responseStatus: response, inviteSender: existing.inviteSender || sender, timeZone: existing.timeZone ?? userZone,
+			...(invite.recurrenceId ? {} : { responseStatus: response }),
+			inviteSender: existing.inviteSender || sender, timeZone: existing.timeZone ?? userZone,
 			uid: existing.uid ?? invite.uid, organizer, participants: participantsFor(existing), inviteDtstamp: existing.inviteDtstamp ?? invite.dtstamp ?? null,
 		}, { schemaReady, existing, rawBody: invite.recurrenceId ? null : rawBody(existing.id), syncLegacy: false });
+		await recordOccurrenceAnswer(existing.id);
 		eventId = existing.id;
 	} else if (plan.action === "upsert-override" && existing) {
 		// Answering one occurrence of a series edits only that occurrence; the series row keeps its times and
@@ -286,6 +307,7 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 			inviteSender: existing.inviteSender || sender, timeZone: existing.timeZone ?? userZone,
 			uid: existing.uid ?? invite.uid, organizer, participants: participantsFor(existing), inviteDtstamp: existing.inviteDtstamp ?? invite.dtstamp ?? null,
 		}, { schemaReady, existing, syncLegacy: false });
+		await recordOccurrenceAnswer(existing.id);
 		eventId = existing.id;
 	} else {
 		const values = {
@@ -311,6 +333,7 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 	const previousInviteResponse = parseStoredInviteAnswer(message.inviteResponse)?.response ?? null;
 	const mailboxAccess = message.mailboxId ? await getMailboxAccessLevel(db, user, message.mailboxId) : null;
 	let replySent = false;
+	let sentFrom: string | null = null;
 	let icloudReply: "confirmed" | "unconfirmed" | "gone" | null = null;
 	let appleLink: string | null = null;
 	let storedUnconfirmed = false;
@@ -339,6 +362,17 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 		if (exact && !candidates.some((candidate) => candidate.toLowerCase() === exact.toLowerCase())) candidates.push(exact);
 	}
 	const mayReply = !!message.mailboxId && (key ? calendarKeyCanSendInvitations(key, message.mailboxId) : mailboxAccess?.canSendOnBehalf === true);
+	const authorizedCandidates: string[] = [];
+	if (mayReply && message.mailboxId) {
+		for (const candidate of candidates) {
+			try {
+				await getAuthorizedSenderAddress(env, { userId: user.id, mailboxId: message.mailboxId, from: candidate });
+				authorizedCandidates.push(candidate);
+			} catch {
+				// This invited address cannot be sent from; the reply skips it as well.
+			}
+		}
+	}
 	if (iCloudInvitation && (!message.mailboxId || !replyTo || !mayReply)) {
 		icloudReply = "unconfirmed";
 		storedUnconfirmed = true;
@@ -410,6 +444,7 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 						attachments: [{ filename: mail.filename, type: mail.attachmentType, content: new TextEncoder().encode(mail.ics).buffer as ArrayBuffer }],
 					});
 					replySent = true;
+					sentFrom = from;
 					break;
 				} catch (error) {
 					// This address may not be one the user can send from; try the next invited address.
@@ -430,6 +465,9 @@ async function postHandler(request: Request, { params }: InviteRouteParams) {
 		}
 	}
 	// A deleted iCloud event must not appear on our calendar as accepted or tentative; keep an existing pending row for removal.
+	const answeredFrom = sentFrom && authorizedCandidates.some((candidate) => normalizeInviteSender(candidate) === normalizeInviteSender(sentFrom)) ? sentFrom : authorizedCandidates[0] ?? null;
+	const answerGuest = normalizeInviteSender(answeredFrom ?? "");
+	occurrenceAnswerGuest = mayReply && answerGuest && invited.has(answerGuest) ? answerGuest : null;
 	const eventId = icloudGone ? existing?.id ?? null : await applyLocalCalendarAnswer();
 	// The answer on the message is shared with everyone on the mailbox, so a read-only delegate does not set it.
 	if (message.mailboxId && mailboxAccess?.canSendOnBehalf) {
