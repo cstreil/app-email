@@ -12,6 +12,7 @@ import { Tooltip } from "@mailflare/plugin-sdk/host/components/ui/tooltip";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@mailflare/plugin-sdk/host/design-system";
 import { getEmailAddress } from "@mailflare/plugin-sdk/host/lib/email/address";
 import type { MessageListRowActionsProps } from "@mailflare/plugin-sdk/host/components/messages/types";
+import { ROW_REVEAL } from "./row-reveal";
 import { MessageUnsubscribeButton } from "./unsubscribe-button";
 import type { SnoozePreset } from "./message-list-row-actions-utils";
 import { getSnoozePresets, isMessageSnoozed, snoozeMessage, unsnoozeMessage } from "./message-list-row-actions-utils";
@@ -133,9 +134,9 @@ function MessageListRowActionsComponent({ message, folder = "inbox", folderId, o
 	return (
 		<>
 			{/* Overlay on the row's own surface: one line high in the split list, inside the content cell in the list-only layout. */}
-			<div className={compact
-				? "pointer-events-none flex h-5 items-center justify-end gap-0 bg-(--row-bg) opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 [&_svg]:h-3.5 [&_svg]:w-3.5"
-				: "pointer-events-none absolute end-0 top-1/2 z-20 flex h-7 -translate-y-1/2 items-center justify-end gap-0 bg-(--row-bg) opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"}
+			<div className={`${ROW_REVEAL} ${compact
+				? "flex h-5 items-center justify-end gap-0 bg-(--row-bg) [&_svg]:h-3.5 [&_svg]:w-3.5"
+				: "absolute end-0 top-1/2 z-20 flex h-7 -translate-y-1/2 items-center justify-end gap-0 bg-(--row-bg)"}`}
 			>
 				{message.hasUnsubscribe && (
 					<MessageUnsubscribeButton key={message.id} messageId={message.id} variant="row" iconOnly={compact} />

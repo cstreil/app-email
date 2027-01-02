@@ -49,6 +49,7 @@ import { MessageLabelsDialog } from "../labels/message-labels-dialog";
 import { useListFilter, withListFilter } from "./use-list-filter";
 import { SearchMark } from "../mail-search/search-mark";
 import { RowLabels } from "./row-labels";
+import { ROW_CONCEAL, ROW_REVEAL } from "./row-reveal";
 import { MessageFlagIcons } from "./message-flags";
 import { SenderAvatar } from "./sender-avatar";
 import { DATE_GROUP_LABEL_KEYS, groupMessageDate, type MessageDateGroupKey } from "./date-groups";
@@ -325,7 +326,7 @@ function MessageListRowComponent({
 			className={clsx(
 				"absolute z-20 grid cursor-pointer place-items-center",
 				wrapperClass,
-				showCheck ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 max-md:pointer-events-auto",
+				showCheck ? "pointer-events-auto opacity-100" : clsx(ROW_REVEAL, "max-md:pointer-events-auto"),
 			)}
 		>
 			<Checkbox
@@ -349,8 +350,8 @@ function MessageListRowComponent({
 				void toggleMessageStar(message.id, !starred).then((result) => setStarred(result.starred)).catch(() => alertDialog(t("message.error.star")));
 			}}
 			className={clsx(
-				"z-20 place-items-center rounded-[7px] text-fg-secondary transition-colors hover:bg-surface-muted hover:text-fg",
-				starred ? "text-star hover:text-star" : "pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100",
+				"z-20 place-items-center rounded-[7px] text-fg-secondary hover:bg-surface-muted hover:text-fg",
+				starred ? "text-star transition-colors hover:text-star" : ROW_REVEAL,
 				visibleOnMobile ? "grid" : "hidden md:grid",
 				extraClass,
 			)}
@@ -424,7 +425,7 @@ function MessageListRowComponent({
 							name={party}
 							email={message.fromAddr}
 							size={36}
-							className={clsx("transition-opacity duration-100", showCheck ? "opacity-0" : "group-hover:opacity-0 group-focus-within:opacity-0")}
+							className={showCheck ? "opacity-0" : ROW_CONCEAL}
 						/>
 						{checkbox("-start-2 -top-2 size-9 max-md:-start-2.5 max-md:-top-2.5 max-md:size-11")}
 					</span>
@@ -537,7 +538,7 @@ function MessageListRowComponent({
 						name={party}
 						email={message.fromAddr}
 						size={28}
-						className={clsx("transition-opacity duration-100", showCheck ? "opacity-0" : "group-hover:opacity-0 group-focus-within:opacity-0")}
+						className={showCheck ? "opacity-0" : ROW_CONCEAL}
 					/>
 					{checkbox("-start-1 -top-1 size-9")}
 				</span>
